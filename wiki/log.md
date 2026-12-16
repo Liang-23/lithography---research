@@ -3,7 +3,7 @@ title: "Wiki Log"
 type: operation-log
 authority_class: derived
 authority_scope: wiki-audit-only
-last_updated: 2026-10-14
+last_updated: 2026-12-15
 ---
 
 # Wiki Log
@@ -238,3 +238,13 @@ Append-only chronological record of wiki operations.
 - **Authority boundaries:** User acceptance authorizes recording **three candidates and their rationale**, not a selected persistent Method, experiment, performance result, physical TCC claim, Evidence promotion, or new Graph node.
 - **Reused/left unchanged:** No duplicate new Wiki concept page, no index change (existing synthesis entry already valid), no Locked Core, Source, Verified Evidence, Experiment, Decision, `raw/`, or other Method changes.
 - **Validation status:** Documentary coherence reviewed; no numerical experiments or full project Wiki health/lint process executed in this GitHub-only update. Existing reported unresolved wiki links remain outside this bounded change.
+
+## [2026-12-15] sync | METHOD-0003 Specified Architecture and EXP-0004 Preparation
+
+- **Projection outcome: `projected`.** Substantively revised [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] in natural Chinese (preserving exact English technical terms) to synthesize the 2026-12-15 architecture convergence of `METHOD-0003` (`concept` $\to$ `specified`), `DATA-0001` geometry-aware family audit, and draft `EXP-0004` feasibility plan.
+- **Canonical delta used (non-clickable references):** `05_Method_Design/METHOD-0003_Mask_Conditioned_Effective_Mode_FD_GNN.md` (`METHOD-0003`), `06_Experiments/EXP-0004/Plan.md` (`EXP-0004`), `02_Evidence/DATA-0001_MetalSet_PixelILT_Litho.md` (`DATA-0001`, `EV-0007`), `08_Project_Status/Current_State.md`, and canonical Chinese architecture PDFs under `docs/architecture_diagrams/`.
+- **Changed human-readable meaning:** Explained how `W1`–`W6` are resolved inside the strict 3-node graph $(F_k, P_{k,l}, D_q)$ with $q = k - l$ routing via `Alt 1` Dual-Stream MPNN + bidirectional $D_q$ 4-point trispectrum contraction $\tau_{k,l}^{(t)}$ ($0\Delta$ mode invariance $\implies 1\Delta$ intensity equivariance, global-phase/polarity invariance, nonzero at $A(q) = 0$, bypassing $F_0$ over-squashing), target-oriented $\pm q$ descriptors, `Guarded PNA`, smooth `soft-modulus` pooling, bias-free $W_{\mathbb{C}}$, and $u_k^{(T)}$ contraction; decoupled $2\times$ zero-padded `Alt 4` `SOCS-FFT` rendering (`W3`/`W6`); Shift-Invariant `G2` (Encoder $\beta$) rejecting shift-variant Encoder $\alpha$; mandatory static `B0` baseline and conditional `resist` nonlinearity probe (`W5`); `DATA-0001` `MetalSet` $D_4$+translation canonical family audit ($16{,}422$ matched quadruples, $13{,}983$ families, $22.35\%$ duplicate/symmetry trap avoided, zero cross-split family leakage); and `EXP-0004` three-gate / 3-tier compute escalation framework.
+- **Wiki files updated:** `wiki/syntheses/fd-gnn-effective-mode-feature-aggregation.md`, `wiki/overview.md` (concise update to `Current design exploration (unselected)` only), `wiki/index.md`, and this append-only `wiki/log.md`.
+- **Reused / left unchanged:** Reused existing source notes ([[neural-message-passing-for-quantum-chemistry|Neural Message Passing for Quantum Chemistry]], [[how-powerful-are-graph-neural-networks|How Powerful are Graph Neural Networks?]], [[deep-sets|Deep Sets]]) and concept notes ([[Forward Computational Lithography Simulation]], [[Physics Knowledge Integration]], [[Neural Representation Learning]], [[Output-level Physical Correction]], [[Physics-defined Solution Space Projection]], [[Projection-based Knowledge Distillation]]); created no redundant new concept pages.
+- **Authority and epistemic boundaries preserved:** `METHOD-0003` remains `specified` (`draft` / `candidate-method-only`, NOT `selected` or `tested`); `EXP-0004` remains `draft` awaiting project-lead approval (Phase C training not authorized); `SRC-0016`–`SRC-0018` remain unaudited background; `EV-0007` remains `unverified`; `DATA-0001` lacks optical conditions $\alpha$; `METHOD-0001` and `METHOD-0002` remain independent; no ADR or `00_Project_Core/` change was made.
+- **Validation:** Verified with `tools/health.py` (zero cross-plane edges, zero new broken wikilinks, `.obsidian/graph.json` scope `path:wiki -file:index -file:log` intact), Obsidian MathJax delimiter/backtick checks, and language-preservation checks. No visual Graph generation was performed.

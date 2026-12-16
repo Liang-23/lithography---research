@@ -13,7 +13,7 @@ reviewed_by:
 approved_by:
 approval_ref:
 created_at: 2026-08-26
-updated_at: 2026-10-14
+updated_at: 2026-12-15
 core_alignment: pass
 exclude_from_synthesis: true
 ---
@@ -24,7 +24,7 @@ This file contains bounded actions, not an open-ended idea list. An action may b
 
 ## Current next step
 
-NA-0012 is the **proposed** design action to specify a lightweight full Mask-spectrum Global Encoder for the FD-GNN Effective Mode Generator. NA-0011 continues to capture candidate two-round high-dimensional Frequency/Pair message design and L0/G1/G2 comparison. NA-0010 remains blocked for separate Architecture 3. No Method is selected, data frozen, or experiment authorized.
+`NA-0013` is the active **proposed** next step: the project lead reviews and explicitly approves `06_Experiments/EXP-0004/Plan.md` (after verifying Gate 0 Phase B physics/symmetry tests in `tests/test_fd_gnn_physics.py`) and launches Phase C real-dataset validation of `METHOD-0003` across Tier 1 (local RTX 4060) / Tier 2 (Google Colab via `notebooks/exp0004_colab_runner.ipynb`) / Tier 3 (advisor Linux GPU server). `NA-0011` and `NA-0012` are completed at the conceptual specification level and merged into specified candidate `METHOD-0003`. `NA-0010` remains blocked for separate Architecture 3. No Method is selected, no ADR created, and Phase C training is NOT authorized until `EXP-0004/Plan.md` is approved.
 
 ## NA-0001 — Review governance skeleton
 
@@ -123,26 +123,36 @@ NA-0012 is the **proposed** design action to specify a lightweight full Mask-spe
 
 ## NA-0011 — Design and compare FD-GNN internal aggregation
 
-- **Status:** in-progress (conceptual review only); user accepted recording candidate ideas including richer Pair messages, two rounds and L0/G1/G2 alternatives, not any formal test execution.
+- **Status:** completed (conceptual specification merged into METHOD-0003)
 - **Owner:** project lead with AI assistance.
-- **Date:** 2026-10-14.
+- **Date:** 2026-10-14 (completed 2026-12-15).
 - **Purpose:** Specify $w_\theta(q)$, hidden update $U_\theta$, effective-mode readout, FFT/complex contracts, and a fair comparison of aggregation variants for the independent `METHOD-0003` concept.
 - **Research framing:** $p_{k,l}=A(k)A^*(l)$ is known; final pair contribution routes only to $q=k-l$. Internal incident Pair-to-Frequency-Node hidden message passing is separate from that physical output route.
-- **First candidate:** $s_k=\sum_{l\in\mathcal N(k)} w_\theta(k-l) A(k)A^*(l)$, untested and not selected.
-- **Blockers to experiment:** data/output contract, indexing and sparse edge policy, numerical/Hermitian/nonnegative constraints, competing aggregators, compute budget and preregistered acceptance criteria.
-- **Completion condition:** project lead reviews a precise, implementable architecture and any formal experiment must subsequently receive separate approval.
-- **Scope:** no code execution, data freeze, Core edit, Method selection, ADR acceptance or verified Evidence promotion.
+- **Completion confirmation (2026-12-15):** Architectural weakness analysis (`W1`–`W6`), the `Alt 1` Dual-Stream equivariant MPNN with bidirectional $D_q$ 4-point trispectrum contraction $\tau_{k,l}^{(t)}$, guarded PNA + smooth `soft-modulus` pooling + bias-free $W_{\mathbb{C}}$, the decoupled $2\times$ frequency zero-padded `Alt 4` `SOCS-FFT` renderer, and the `B0`/`B2`/`C2` controlled comparison ladder have been specified and merged into `05_Method_Design/METHOD-0003_Mask_Conditioned_Effective_Mode_FD_GNN.md` (`method_state: specified`, still `lifecycle_status: draft` / `candidate-method-only`), with canonical Chinese architecture diagrams archived under `docs/architecture_diagrams/`.
+- **Epistemic & governance boundaries preserved:** All `NA-0011` derivations remain `content_origin: ai-assisted` theoretical analysis; `SRC-0016`–`SRC-0018` remain unaudited candidate background (zero `EV-####` promotion); no ADR was created, no Core file was modified, no Method was selected, and empirical validation is delegated to preregistered `EXP-0004` (`NA-0013`).
 
 
 ## NA-0012 — Specify FD-GNN full-spectrum Global Encoder candidates
 
-- **Status:** proposed (no code, training or experiment authorized).
+- **Status:** completed (conceptual specification merged into METHOD-0003)
 - **Owner:** project lead with AI assistance.
-- **Date:** 2026-10-14.
+- **Date:** 2026-10-14 (completed 2026-12-15).
 - **Trigger:** Project lead acknowledged three alternative Mode Generator inputs: L0 local-only, G1 pooled graph-global and G2 separate full input spectrum-global.
-- **Purpose:** Compare lightweight ways to encode the complete 2D complex Fourier spectrum into a mask-specific global signal `g_M^spectrum`, preserving normalized absolute `k_x,k_y`, complex real/imaginary information and meaningful 2D spectral structure.
-- **Design comparisons:** First specify an interpretable coordinate-aware global readout; then assess frequency-aware learned pooling and 2D spectral encoder options. Consider simple concatenation for head fusion before treating FiLM or multi-token attention as follow-on candidates.
-- **Mandatory boundaries:** Preserve Frequency/Pair/Difference node types, existing incidence and Pair→Difference `q=k-l` routing, fixed-optics assumption and image-loss supervision. Record when Graph Frequency nodes are sampled rather than full-spectrum. Do not conflate global context with recovery of omitted pair contributions.
-- **Definition gaps:** FFT grid/indexing; active Frequency coverage; feasible full-spectrum resolution and memory; shift-equivariance and phase handling; `R`, hidden/global widths, method of complex-channel conversion, and exact validation targets.
-- **Completion condition:** Human-readable and mathematically specified G2 encoder candidates plus a fair L0/G1/G2 comparative protocol, without claiming a chosen encoder or measured improvements.
-- **Formal study gate:** Any executable `EXP-####/Plan.md` requires its own preregistration and explicit approval. No Core modification, ADR selection, Evidence promotion, simulator/data freeze or model code change under this action.
+- **Purpose:** Compare lightweight ways to encode the complete 2D complex Fourier spectrum into a mask-specific global signal $g_M^{\mathrm{spectrum}}$, preserving normalized absolute $(k_x, k_y)$, complex phase handling, and meaningful 2D spectral structure without violating spatial shift symmetry.
+- **Completion confirmation (2026-12-15):** Shift-variant Encoder $\alpha$ (raw $[\operatorname{Re}A, \operatorname{Im}A]$ real CNN/pooling) was explicitly rejected for breaking $0\Delta$ mode shift-invariance. Shift-Invariant `G2` (Encoder $\beta$, per-mask lightweight 2D spectral CNN + global `mean`/`max` readout over $X_{\mathrm{spec}}^{\mathrm{inv}}(j) = [\lvert A(j) \rvert, \log(\lvert A(j) \rvert + \epsilon), \lvert A(j) \rvert^2, \widetilde{j}_x, \widetilde{j}_y]$) and Shift-Invariant `G1` were specified and merged into `METHOD-0003`, with the controlled `L0`/`G1`/`G2` experimental comparison protocol frozen in `06_Experiments/EXP-0004/Plan.md`.
+- **Epistemic & governance boundaries preserved:** Conceptual specification only (`content_origin: ai-assisted`); preserves the strict three-node topology and per-mask side-channel boundary; makes no empirical superiority claim, no Method selection, no ADR acceptance, and no Core modification.
+
+
+## NA-0013 — Review and approve EXP-0004/Plan.md and launch Phase C real-dataset validation
+
+- **Status:** proposed (active next step; Phase C training NOT yet authorized)
+- **Owner:** project lead (Plan review and approval), with compute execution across Tier 1–3
+- **Date:** 2026-12-15
+- **Trigger:** Advisor feasibility review sign-off to validate `METHOD-0003` on real `DATA-0001` (`MetalSet`) data, completion of `NA-0011` and `NA-0012` into specified `METHOD-0003`, portable relative-path family-grouped manifest freeze under `06_Experiments/EXP-0004/manifests/`, and Phase B implementation (`src/fd_gnn/`) with Gate 0 physics/symmetry unit tests (`tests/test_fd_gnn_physics.py`).
+- **Purpose:** Review and explicitly approve `06_Experiments/EXP-0004/Plan.md` (including method-local linkage without creating `HYP-0004`, Gate 1 `litho` aerial validation across `B0`/`B2`/`C2-L0`/`C2-G1`/`C2-G2`/`DirectCNN` + `W3` sparse-renderer diagnostic, conditional Gate 2 `W5` `resist` nonlinearity probe under both pure `SOCS-FFT` and `SOCS-FFT` + learnable scalar shift-equivariant sigmoid calibration, and preregistered thresholds), freeze Section 8 of the Plan, and execute Phase C training/evaluation across the 3-tier compute escalation policy:
+  - **Tier 1 (Local Workstation):** Windows RTX 4060 ($8\,\mathrm{GB}$ VRAM, $\le 45\,\mathrm{min}$/model or $50$ epochs, $128 \times 128$ pilot `1,000 / 200 / 200`).
+  - **Tier 2 (Google Colab GPU):** Portable notebook runner `notebooks/exp0004_colab_runner.ipynb` for full Gate 1/Gate 2 sweeps or $256 \times 256$ pilot ($K_{\mathrm{cut}} = 24$).
+  - **Tier 3 (Advisor Linux GPU Server):** Identical YAML CLI (`python -m fd_gnn.train --config ... --data-root ...`) for unattended multi-seed confirmation and full-dataset runs.
+- **Prerequisites before first Phase C run:** Gate 0 (`tests/test_fd_gnn_physics.py` + 2-sample dry run) $100\%$ PASS, verified `06_Experiments/EXP-0004/manifests/manifest_audit.json` (`cross_split_family_overlap == 0`), and explicit project-lead approval recorded in `06_Experiments/EXP-0004/Plan.md` §8.
+- **Completion condition:** Approved `EXP-0004/Plan.md` frozen; all Phase C runs (including any failures or deviations) appended to `06_Experiments/EXP-0004/Run_Log.md`; objective metrics separated from interpretation in `06_Experiments/EXP-0004/Result.md`; empirical go/no-go evidence reported against `B0`, `B2`, and `DirectCNN`.
+- **Scope & governance limits:** Experiment-local candidate evaluation only per `ADR-0003`; no `00_Project_Core/` modification, no automatic Method selection (requires a separate accepted ADR after verified results), no promotion of unaudited sources, and full preservation of `EV-0007` epistemic boundaries on `DATA-0001`.

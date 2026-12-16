@@ -1,0 +1,42 @@
+# EXP-0004 Scale-Up Configuration (256x256, DATA-0001 MetalSet full split)
+# Tier 2 (Google Colab GPU) / Tier 3 (Advisor Linux GPU Server)
+
+experiment_id: EXP-0004
+stage: scaleup_256
+
+data:
+  image_size: 256
+  resize_mode: area
+  target_channel: litho
+  train_manifest: 06_Experiments/EXP-0004/manifests/full_train.csv
+  val_manifest: 06_Experiments/EXP-0004/manifests/full_val.csv
+  test_manifest: 06_Experiments/EXP-0004/manifests/full_test.csv
+  train_random_shift: false
+
+graph:
+  k_cut: 24
+
+model:
+  rank: 12
+  num_layers: 2
+  d_inv: 64
+  d_eq: 16
+  d_q: 16
+  d_g: 64
+  pad_factor: 2
+  eps: 1e-8
+  softmod_tau: 1.0
+  use_equivariant_stream: true
+  resist_sigmoid_head: false
+  b2_hidden: 112
+  cnn_channels: 40
+
+train:
+  seed: 42
+  epochs: 50
+  batch_size: 4
+  lr: 1e-3
+  weight_decay: 1e-4
+  grad_clip: 1.0
+  ssim_weight: 0.0
+  num_workers: 4

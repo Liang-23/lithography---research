@@ -3,7 +3,7 @@ title: "Wiki Index"
 type: index
 authority_class: derived
 authority_scope: wiki-navigation-only
-last_updated: 2026-10-14
+last_updated: 2026-12-15
 ---
 
 # Wiki Index
@@ -54,4 +54,4 @@ last_updated: 2026-10-14
 - [[amortized-projection-and-solver-distillation|Amortized Projection and Solver Distillation]] — corpus-relative comparison of solver removal, retained correction, and amortization
 - [[high-dimensional-safe-correction|High-dimensional Safe Correction]] — spatial-output evidence, damaging-correction modes, and unresolved safeguards
 - [[three-topic-architecture-and-occupancy-map|Three-topic Architecture and Occupancy Map]] — cross-paper mechanism and inference-dependency map
-- [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] — user-reviewed design progress; distinct `METHOD-0003` concept, untested difference-conditioned Aggregation Candidate A, and three registered foundational sources
+- [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] — 2026-12-15 converged candidate synthesis for `METHOD-0003` (`specified`, draft/unselected): `Alt 1` Dual-Stream MPNN with bidirectional $D_q$ 4-point trispectrum, Shift-Invariant `G2` side-channel, decoupled `Alt 4` `SOCS-FFT`, `W1`–`W6` resolution with mandatory `B0` baseline, `DATA-0001` $D_4$+translation family audit, and draft `EXP-0004` plan awaiting approval

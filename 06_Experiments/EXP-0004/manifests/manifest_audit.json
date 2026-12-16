@@ -1,0 +1,846 @@
+{
+  "schema_version": "1.0",
+  "dataset_id": "DATA-0001",
+  "experiment_id": "EXP-0004",
+  "dataset_dir_name": "MetalSet",
+  "generated_utc": "2026-12-16T02:57:35Z",
+  "script_relpath": "scripts/audit_metalset.py",
+  "csv_header": [
+    "stem",
+    "mask_relpath",
+    "litho_relpath",
+    "resist_relpath",
+    "printed_relpath",
+    "family_id"
+  ],
+  "portable_relative_paths_verified": true,
+  "split_policy": {
+    "seed": 42,
+    "pilot_seeds": {
+      "pilot_train": 43,
+      "pilot_val": 44,
+      "pilot_test": 45
+    },
+    "target_fractions": {
+      "train": 0.8,
+      "val": 0.1,
+      "test": 0.1
+    },
+    "pilot_sampling_policy": "Deterministic 1-representative-per-unique-family draw strictly inside each full split (train/val/test), preserving zero cross-split family overlap and eliminating intra-pilot exact/symmetry duplication.",
+    "observed_full_fractions": {
+      "train": 0.800024,
+      "val": 0.099988,
+      "test": 0.099988
+    }
+  },
+  "inventory": {
+    "directory_counts": {
+      "pixelILT": {
+        "total_entries": 16472,
+        "png_count": 16472,
+        "non_png_count": 0,
+        "non_png_files": []
+      },
+      "litho": {
+        "total_entries": 16423,
+        "png_count": 16423,
+        "non_png_count": 0,
+        "non_png_files": []
+      },
+      "resist": {
+        "total_entries": 16422,
+        "png_count": 16422,
+        "non_png_count": 0,
+        "non_png_files": []
+      },
+      "printed": {
+        "total_entries": 16422,
+        "png_count": 16422,
+        "non_png_count": 0,
+        "non_png_files": []
+      },
+      "glp": {
+        "glp_count": 16472
+      }
+    },
+    "four_way_matched_count": 16422,
+    "four_way_union_count": 16472,
+    "unmatched_total_count": 50,
+    "unmatched_by_presence_pattern": {
+      "pixelILT": {
+        "count": 49,
+        "stems": [
+          "cell1044",
+          "cell1045",
+          "cell1046",
+          "cell1047",
+          "cell1048",
+          "cell10449",
+          "cell10450",
+          "cell10451",
+          "cell10452",
+          "cell10453",
+          "cell10454",
+          "cell10455",
+          "cell10456",
+          "cell10457",
+          "cell10458",
+          "cell10459",
+          "cell10460",
+          "cell10461",
+          "cell10462",
+          "cell10463",
+          "cell10464",
+          "cell10465",
+          "cell10466",
+          "cell10467",
+          "cell10468",
+          "cell10469",
+          "cell10470",
+          "cell10471",
+          "cell10472",
+          "cell10473",
+          "cell10474",
+          "cell10475",
+          "cell10476",
+          "cell10477",
+          "cell10478",
+          "cell10479",
+          "cell10480",
+          "cell10481",
+          "cell10482",
+          "cell10483",
+          "cell10484",
+          "cell10485",
+          "cell10486",
+          "cell10487",
+          "cell10488",
+          "cell10489",
+          "cell10490",
+          "cell10491",
+          "cell10492"
+        ]
+      },
+      "pixelILT+litho": {
+        "count": 1,
+        "stems": [
+          "cell10448"
+        ]
+      }
+    }
+  },
+  "stem_naming_analysis": {
+    "total_matched_stems": 16422,
+    "signature_counts": {
+      "cell#": 16422
+    },
+    "all_match_flat_cell_int": true,
+    "non_cell_int_count": 0,
+    "filename_contains_family_delimiter": false,
+    "cell_int_min": 0,
+    "cell_int_max": 16753,
+    "cell_int_missing_gaps_in_span": 332
+  },
+  "family_grouping": {
+    "rule_name": "glp_d4_translation_canonical_sha256",
+    "rationale": "All 16,422 MetalSet stems use flat opaque sequential names (cell0..cell16753) with no layout/cell prefix delimiter and uniform GLP header (CNAME Temp_Top, LEVEL M1). Content inspection reveals extensive exact layout duplicates and exact translated/dihedral copies scattered across non-adjacent cell indices. Grouping by canonical D4 (8 rotations/reflections) + 2D-translation-normalized GLP polygon geometry prevents both exact-duplicate leakage and translation/symmetry leakage into shift-equivariant models.",
+    "family_id_format": "glp_d4t_<first_16_hex_of_canonical_sha256>",
+    "unknown_glp_directives_count": 0,
+    "unknown_glp_directives": {},
+    "unique_exact_glp_count": 14293,
+    "exact_glp_multi_member_group_count": 1185,
+    "exact_glp_samples_in_multi_member_groups": 3314,
+    "unique_family_count": 13983,
+    "family_multi_member_group_count": 1232,
+    "family_samples_in_multi_member_groups": 3671,
+    "d4_or_translation_merged_group_count": 222,
+    "d4_or_translation_merged_sample_count": 1015,
+    "d4_or_translation_merged_examples": [
+      {
+        "family_id": "glp_d4t_05bc56b43e327848",
+        "member_count": 2,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell9504",
+          "cell9804"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_06883f8d1d4061f2",
+        "member_count": 4,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell12843",
+          "cell13322",
+          "cell13390",
+          "cell14747"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_077a0ceb2924736f",
+        "member_count": 3,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell14287",
+          "cell16311",
+          "cell16646"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_080df2a8e62544fd",
+        "member_count": 5,
+        "distinct_exact_glp_count": 3,
+        "sample_members": [
+          "cell4647",
+          "cell6174",
+          "cell6442",
+          "cell7101",
+          "cell7298"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_0c28b483dbc59ef2",
+        "member_count": 4,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell12729",
+          "cell13500",
+          "cell14910",
+          "cell16259"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_0d27f7acbf4e8680",
+        "member_count": 3,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell8477",
+          "cell10661",
+          "cell12007"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_0d6eaf013ccbfb41",
+        "member_count": 3,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell8752",
+          "cell10769",
+          "cell14690"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_0f16f0af386ed547",
+        "member_count": 2,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell1919",
+          "cell7824"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_117c22fe16562e1b",
+        "member_count": 3,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell13027",
+          "cell13865",
+          "cell13908"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_138d840cf0c9313c",
+        "member_count": 2,
+        "distinct_exact_glp_count": 2,
+        "sample_members": [
+          "cell8508",
+          "cell11344"
+        ]
+      }
+    ],
+    "max_family_size": 63,
+    "family_size_histogram": {
+      "1": 12751,
+      "2": 807,
+      "3": 218,
+      "4": 77,
+      "5": 41,
+      "6": 25,
+      "7": 19,
+      "8": 16,
+      "9": 7,
+      "10": 4,
+      "11": 1,
+      "12": 3,
+      "13": 2,
+      "14": 1,
+      "15": 2,
+      "16": 2,
+      "17": 1,
+      "18": 2,
+      "19": 1,
+      "34": 1,
+      "58": 1,
+      "63": 1
+    },
+    "largest_families": [
+      {
+        "family_id": "glp_d4t_533fc6cc086227ac",
+        "member_count": 63,
+        "sample_members": [
+          "cell545",
+          "cell2258",
+          "cell2956",
+          "cell3071",
+          "cell4732",
+          "cell5509",
+          "cell6370",
+          "cell7853",
+          "cell8063",
+          "cell8242"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_d53ccb995931d073",
+        "member_count": 58,
+        "sample_members": [
+          "cell656",
+          "cell1225",
+          "cell4223",
+          "cell5160",
+          "cell5396",
+          "cell5404",
+          "cell5852",
+          "cell6015",
+          "cell6029",
+          "cell6052"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_84422f919f93e798",
+        "member_count": 34,
+        "sample_members": [
+          "cell46",
+          "cell51",
+          "cell906",
+          "cell1094",
+          "cell1504",
+          "cell2726",
+          "cell3298",
+          "cell3689",
+          "cell5579",
+          "cell5753"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_38971b12580af109",
+        "member_count": 19,
+        "sample_members": [
+          "cell4808",
+          "cell7374",
+          "cell8482",
+          "cell9145",
+          "cell9284",
+          "cell9287",
+          "cell9944",
+          "cell10590",
+          "cell11674",
+          "cell12193"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_5c884735f9f31a0f",
+        "member_count": 18,
+        "sample_members": [
+          "cell2234",
+          "cell3890",
+          "cell4993",
+          "cell5591",
+          "cell7010",
+          "cell7087",
+          "cell7682",
+          "cell9186",
+          "cell9367",
+          "cell9659"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_683139771ed7fe61",
+        "member_count": 18,
+        "sample_members": [
+          "cell2568",
+          "cell4105",
+          "cell8733",
+          "cell9072",
+          "cell9155",
+          "cell9208",
+          "cell9229",
+          "cell9353",
+          "cell9439",
+          "cell9693"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_dc50d6dcd5880ed6",
+        "member_count": 17,
+        "sample_members": [
+          "cell1490",
+          "cell1542",
+          "cell1569",
+          "cell3053",
+          "cell3661",
+          "cell5258",
+          "cell8860",
+          "cell8945",
+          "cell10118",
+          "cell10817"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_2cf535c473ab340e",
+        "member_count": 16,
+        "sample_members": [
+          "cell4667",
+          "cell4850",
+          "cell4934",
+          "cell5869",
+          "cell6270",
+          "cell7146",
+          "cell8870",
+          "cell9057",
+          "cell9623",
+          "cell10095"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_c70579aa9a86f4e6",
+        "member_count": 16,
+        "sample_members": [
+          "cell206",
+          "cell5174",
+          "cell5352",
+          "cell9902",
+          "cell9925",
+          "cell10611",
+          "cell13155",
+          "cell13839",
+          "cell13994",
+          "cell14331"
+        ]
+      },
+      {
+        "family_id": "glp_d4t_592f97e48a165117",
+        "member_count": 15,
+        "sample_members": [
+          "cell1310",
+          "cell1923",
+          "cell9771",
+          "cell11922",
+          "cell13190",
+          "cell13223",
+          "cell14008",
+          "cell14078",
+          "cell14232",
+          "cell14581"
+        ]
+      }
+    ]
+  },
+  "leakage_assertions": {
+    "cross_split_family_overlap": 0,
+    "cross_split_stem_overlap": 0,
+    "full_family_overlap_breakdown": {
+      "train_vs_val": 0,
+      "train_vs_test": 0,
+      "val_vs_test": 0
+    },
+    "pilot_family_overlap_breakdown": {
+      "train_vs_val": 0,
+      "train_vs_test": 0,
+      "val_vs_test": 0
+    },
+    "pilot_subset_of_full_verified": true
+  },
+  "manifests": {
+    "full_train.csv": {
+      "filename": "full_train.csv",
+      "row_count": 13138,
+      "unique_family_count": 11234,
+      "size_bytes": 1545751,
+      "sha256": "7ac462eadfde5c08c66e6238d11dab36a426230efff9a8e43485131df887c127"
+    },
+    "full_val.csv": {
+      "filename": "full_val.csv",
+      "row_count": 1642,
+      "unique_family_count": 1417,
+      "size_bytes": 193120,
+      "sha256": "c6a936c635e718bf5ea8d985539b6f507f43a3b1d9827cec0b2a000fc6fa4717"
+    },
+    "full_test.csv": {
+      "filename": "full_test.csv",
+      "row_count": 1642,
+      "unique_family_count": 1332,
+      "size_bytes": 193125,
+      "sha256": "d20175d2116bfdfe541845b5ded8196b5fa7009d5005121119e7ddf5aa94cb9e"
+    },
+    "pilot_train.csv": {
+      "filename": "pilot_train.csv",
+      "row_count": 1000,
+      "unique_family_count": 1000,
+      "size_bytes": 117423,
+      "sha256": "bcb60efc17f38ebcbe7660d4b4281415387f62cdbdc4cec925de0cfdead04b76"
+    },
+    "pilot_val.csv": {
+      "filename": "pilot_val.csv",
+      "row_count": 200,
+      "unique_family_count": 200,
+      "size_bytes": 23493,
+      "sha256": "217944800f7313f53c0e2ca9ac196919242cc134cac0d5f1f5ab44db0d1b66cc"
+    },
+    "pilot_test.csv": {
+      "filename": "pilot_test.csv",
+      "row_count": 200,
+      "unique_family_count": 200,
+      "size_bytes": 23598,
+      "sha256": "c848820d585f5d08cede485945180e82dc0a2d696f1df4c087ebaaf92ba8fc02"
+    }
+  },
+  "sampled_pixel_stats": {
+    "sample_size": 100,
+    "sampling_seed": 52,
+    "sampled_stems_first_10": [
+      "cell37",
+      "cell132",
+      "cell140",
+      "cell173",
+      "cell363",
+      "cell933",
+      "cell1109",
+      "cell1121",
+      "cell1126",
+      "cell1389"
+    ],
+    "sampled_stems_last_10": [
+      "cell14628",
+      "cell15091",
+      "cell15214",
+      "cell15268",
+      "cell16083",
+      "cell16084",
+      "cell16151",
+      "cell16317",
+      "cell16682",
+      "cell16720"
+    ],
+    "sampled_stems": [
+      "cell37",
+      "cell132",
+      "cell140",
+      "cell173",
+      "cell363",
+      "cell933",
+      "cell1109",
+      "cell1121",
+      "cell1126",
+      "cell1389",
+      "cell1425",
+      "cell1519",
+      "cell1793",
+      "cell2280",
+      "cell2303",
+      "cell2383",
+      "cell2499",
+      "cell2863",
+      "cell2925",
+      "cell2991",
+      "cell3044",
+      "cell3483",
+      "cell4034",
+      "cell4050",
+      "cell4222",
+      "cell4231",
+      "cell4322",
+      "cell4392",
+      "cell4510",
+      "cell4607",
+      "cell4673",
+      "cell4803",
+      "cell4918",
+      "cell4946",
+      "cell4954",
+      "cell5024",
+      "cell5043",
+      "cell5062",
+      "cell5121",
+      "cell5222",
+      "cell5226",
+      "cell5553",
+      "cell5593",
+      "cell5634",
+      "cell5899",
+      "cell5912",
+      "cell6015",
+      "cell6060",
+      "cell6112",
+      "cell6377",
+      "cell6574",
+      "cell6615",
+      "cell6632",
+      "cell6714",
+      "cell6843",
+      "cell7011",
+      "cell7165",
+      "cell7579",
+      "cell7596",
+      "cell7798",
+      "cell7857",
+      "cell8111",
+      "cell8296",
+      "cell8610",
+      "cell8828",
+      "cell9028",
+      "cell9215",
+      "cell9907",
+      "cell10114",
+      "cell10658",
+      "cell10706",
+      "cell11454",
+      "cell12098",
+      "cell12114",
+      "cell12284",
+      "cell12302",
+      "cell12437",
+      "cell12523",
+      "cell12831",
+      "cell12942",
+      "cell13102",
+      "cell13173",
+      "cell13478",
+      "cell13513",
+      "cell13720",
+      "cell13823",
+      "cell14076",
+      "cell14188",
+      "cell14281",
+      "cell14574",
+      "cell14628",
+      "cell15091",
+      "cell15214",
+      "cell15268",
+      "cell16083",
+      "cell16084",
+      "cell16151",
+      "cell16317",
+      "cell16682",
+      "cell16720"
+    ],
+    "channels": {
+      "pixelILT": {
+        "sampled_count": 100,
+        "corrupt_count": 0,
+        "image_sizes_wh": [
+          [
+            2048,
+            2048
+          ]
+        ],
+        "pil_modes": [
+          "L"
+        ],
+        "dtypes": [
+          "uint8"
+        ],
+        "channel_counts": [
+          1
+        ],
+        "uint8_min": 0,
+        "uint8_max": 255,
+        "uint8_mean": 23.125112,
+        "uint8_std": 73.226584,
+        "norm01_min": 0.0,
+        "norm01_max": 1.0,
+        "norm01_mean": 0.090687,
+        "norm01_std": 0.287163,
+        "per_image_mean_uint8_min": 5.070448,
+        "per_image_mean_uint8_max": 32.659764,
+        "global_unique_value_count": 2,
+        "per_image_unique_count_min": 2,
+        "per_image_unique_count_max": 2,
+        "per_image_unique_count_mean": 2.0,
+        "is_binary_0_255": true,
+        "intermediate_pixel_fraction_1_to_254": 0.0,
+        "observed_unique_values": [
+          0,
+          255
+        ]
+      },
+      "litho": {
+        "sampled_count": 100,
+        "corrupt_count": 0,
+        "image_sizes_wh": [
+          [
+            2048,
+            2048
+          ]
+        ],
+        "pil_modes": [
+          "L"
+        ],
+        "dtypes": [
+          "uint8"
+        ],
+        "channel_counts": [
+          1
+        ],
+        "uint8_min": 0,
+        "uint8_max": 130,
+        "uint8_mean": 8.306471,
+        "uint8_std": 15.192624,
+        "norm01_min": 0.0,
+        "norm01_max": 0.509804,
+        "norm01_mean": 0.032574,
+        "norm01_std": 0.059579,
+        "per_image_mean_uint8_min": 1.608851,
+        "per_image_mean_uint8_max": 12.962458,
+        "global_unique_value_count": 131,
+        "per_image_unique_count_min": 82,
+        "per_image_unique_count_max": 131,
+        "per_image_unique_count_mean": 96.58,
+        "is_binary_0_255": false,
+        "intermediate_pixel_fraction_1_to_254": 0.456879,
+        "observed_unique_values": {
+          "first_10": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "last_10": [
+            121,
+            122,
+            123,
+            124,
+            125,
+            126,
+            127,
+            128,
+            129,
+            130
+          ]
+        }
+      },
+      "resist": {
+        "sampled_count": 100,
+        "corrupt_count": 0,
+        "image_sizes_wh": [
+          [
+            2048,
+            2048
+          ]
+        ],
+        "pil_modes": [
+          "L"
+        ],
+        "dtypes": [
+          "uint8"
+        ],
+        "channel_counts": [
+          1
+        ],
+        "uint8_min": 0,
+        "uint8_max": 255,
+        "uint8_mean": 6.156114,
+        "uint8_std": 34.494387,
+        "norm01_min": 0.0,
+        "norm01_max": 1.0,
+        "norm01_mean": 0.024142,
+        "norm01_std": 0.135272,
+        "per_image_mean_uint8_min": 0.771443,
+        "per_image_mean_uint8_max": 15.043491,
+        "global_unique_value_count": 256,
+        "per_image_unique_count_min": 254,
+        "per_image_unique_count_max": 256,
+        "per_image_unique_count_mean": 255.77,
+        "is_binary_0_255": false,
+        "intermediate_pixel_fraction_1_to_254": 0.126144,
+        "observed_unique_values": {
+          "first_10": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "last_10": [
+            246,
+            247,
+            248,
+            249,
+            250,
+            251,
+            252,
+            253,
+            254,
+            255
+          ]
+        }
+      },
+      "printed": {
+        "sampled_count": 100,
+        "corrupt_count": 0,
+        "image_sizes_wh": [
+          [
+            2048,
+            2048
+          ]
+        ],
+        "pil_modes": [
+          "L"
+        ],
+        "dtypes": [
+          "uint8"
+        ],
+        "channel_counts": [
+          1
+        ],
+        "uint8_min": 0,
+        "uint8_max": 255,
+        "uint8_mean": 5.936125,
+        "uint8_std": 38.450935,
+        "norm01_min": 0.0,
+        "norm01_max": 1.0,
+        "norm01_mean": 0.023279,
+        "norm01_std": 0.150788,
+        "per_image_mean_uint8_min": 0.7295,
+        "per_image_mean_uint8_max": 14.869362,
+        "global_unique_value_count": 2,
+        "per_image_unique_count_min": 2,
+        "per_image_unique_count_max": 2,
+        "per_image_unique_count_mean": 2.0,
+        "is_binary_0_255": true,
+        "intermediate_pixel_fraction_1_to_254": 0.0,
+        "observed_unique_values": [
+          0,
+          255
+        ]
+      }
+    },
+    "cross_channel_checks": {
+      "resist_vs_printed_exact_equal_count": 0,
+      "resist_vs_printed_mean_abs_diff_uint8": 1.784803,
+      "litho_vs_resist_mean_abs_diff_uint8": 9.539531
+    }
+  },
+  "epistemic_boundary_note": "Audit verifies directory inventory, layout-geometry duplication/symmetry grouping, portable manifest integrity, and encoded uint8 PNG statistics only. Per EV-0007, optical conditions alpha remain absent and physical units / simulator provenance of local PNGs remain unverified."
+}

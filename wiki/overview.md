@@ -8,7 +8,7 @@ authority_scope: human-readable-wiki-only
 canonical_refs:
   - "00_Project_Core/Project_Overview.md"
   - "00_Project_Core/Research_Requirement.md"
-last_updated: 2026-08-27
+last_updated: 2026-12-15
 ---
 .
 # 2-3nm litho Overview
@@ -46,7 +46,7 @@ Within that family, [[Output-level Physical Correction]] may use [[Physics-defin
 
 ## Current design exploration (unselected)
 
-A separate draft [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] describes the project's 2026-10-14 user-reviewed progress toward a Mask-conditioned forward surrogate. It uses deterministic Mask Fourier Pair Products, learns hidden features from frequency-difference graph relations, predicts latent Effective Modes, and applies physically routed pair contributions to reconstruct an Aerial Image. This is a **conceptual, unimplemented candidate**, not a Core change, selected Method or verified superiority claim. The existing output-correction candidate family remains separately recorded.
+A separate draft synthesis [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] tracks the 2026-12-15 converged specification of candidate `METHOD-0003` (`method_state: specified`, `draft` / `candidate-method-only`). Within the strict three-node frequency-difference graph $(F_k, P_{k,l}, D_q)$ with $q = k - l$ routing, it combines an `Alt 1` Dual-Stream equivariant MPNN and bidirectional $D_q$ 4-point trispectrum contraction with a Shift-Invariant `G2` per-mask full-spectrum side-channel, while decoupling sparse internal message passing from an exact $2\times$ frequency zero-padded `Alt 4` `SOCS-FFT` optical renderer; real-data feasibility and `W1`–`W6` validation (including mandatory static baseline `B0` and a conditional `resist` nonlinearity probe) are drafted in `EXP-0004` on family-grouped `DATA-0001` (`MetalSet`) manifests. This remains an **unselected, untested candidate** (`EXP-0004` awaits project-lead approval before Phase C training; `DATA-0001` lacks optical conditions $\alpha$ and `EV-0007` remains `unverified`), not a Core change, selected Method, or verified superiority claim. The existing output-correction candidate family remains separately recorded.
 
 ## Unresolved questions
 

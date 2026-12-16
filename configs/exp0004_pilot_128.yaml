@@ -1,0 +1,42 @@
+# EXP-0004 Primary Pilot Configuration (128x128, DATA-0001 MetalSet litho target)
+# Tier 1 target hardware: local RTX 4060 (8 GB VRAM, <=45 min/model or 50 epochs)
+
+experiment_id: EXP-0004
+stage: gate1_pilot_128
+
+data:
+  image_size: 128
+  resize_mode: area
+  target_channel: litho
+  train_manifest: 06_Experiments/EXP-0004/manifests/pilot_train.csv
+  val_manifest: 06_Experiments/EXP-0004/manifests/pilot_val.csv
+  test_manifest: 06_Experiments/EXP-0004/manifests/pilot_test.csv
+  train_random_shift: false
+
+graph:
+  k_cut: 16
+
+model:
+  rank: 12
+  num_layers: 2
+  d_inv: 64
+  d_eq: 16
+  d_q: 16
+  d_g: 64
+  pad_factor: 2
+  eps: 1e-8
+  softmod_tau: 1.0
+  use_equivariant_stream: true
+  resist_sigmoid_head: false
+  b2_hidden: 112
+  cnn_channels: 40
+
+train:
+  seed: 42
+  epochs: 50
+  batch_size: 8
+  lr: 1e-3
+  weight_decay: 1e-4
+  grad_clip: 1.0
+  ssim_weight: 0.0
+  num_workers: 2

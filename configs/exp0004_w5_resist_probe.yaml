@@ -1,0 +1,43 @@
+# EXP-0004 Gate 2 Conditional W5 Nonlinearity Probe (128x128, MetalSet resist target)
+# Tests BOTH pure SOCS-FFT (--no-resist-sigmoid-head) and SOCS-FFT + pointwise learnable
+# scalar shift-equivariant sigmoid calibration (--resist-sigmoid-head, default below).
+
+experiment_id: EXP-0004
+stage: gate2_w5_resist_probe
+
+data:
+  image_size: 128
+  resize_mode: area
+  target_channel: resist
+  train_manifest: 06_Experiments/EXP-0004/manifests/pilot_train.csv
+  val_manifest: 06_Experiments/EXP-0004/manifests/pilot_val.csv
+  test_manifest: 06_Experiments/EXP-0004/manifests/pilot_test.csv
+  train_random_shift: false
+
+graph:
+  k_cut: 16
+
+model:
+  rank: 12
+  num_layers: 2
+  d_inv: 64
+  d_eq: 16
+  d_q: 16
+  d_g: 64
+  pad_factor: 2
+  eps: 1e-8
+  softmod_tau: 1.0
+  use_equivariant_stream: true
+  resist_sigmoid_head: true
+  b2_hidden: 112
+  cnn_channels: 40
+
+train:
+  seed: 42
+  epochs: 50
+  batch_size: 8
+  lr: 1e-3
+  weight_decay: 1e-4
+  grad_clip: 1.0
+  ssim_weight: 0.0
+  num_workers: 2

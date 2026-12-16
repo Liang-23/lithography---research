@@ -1,0 +1,498 @@
+"""Training CLI for METHOD-0003 / EXP-0004 Ablation Suite.
+
+Usage example:
+    python -m fd_gnn.train \\
+        --config configs/exp0004_pilot_128.yaml \\
+        --data-root /path/to/MetalSet \\
+        --model c2_g2
+
+Features:
+- Portable across Windows RTX 4060, Google Colab GPU, and Linux GPU servers.
+- Zero hardcoded paths; PyYAML with clean built-in fallback if PyYAML is absent.
+- Automatic CUDA/CPU selection, fp32-safe complex ops under optional CUDA AMP.
+- Logs epoch MSE/NMSE/SSIM/Sobel-contour, peak VRAM, latency (ms/img), C2 graph
+  diagnostics, symmetry verification, and saves JSON metrics + best checkpoint.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from .dataset import MetalSetDataset
+from .graph_builder import PupilFrequencyGraph
+from .metrics import (
+    diff_freq_error,
+    edge_contour_error,
+    global_phase_invariance_error,
+    mse,
+    nmse,
+    physical_validity_diagnostics,
+    shift_equivariance_error,
+    ssim,
+)
+from .models import build_model, count_parameters
+
+
+def _parse_scalar(raw: str) -> Any:
+    """Parse a scalar YAML value without external dependencies."""
+    s = raw.strip()
+    if s == "" or s in ("null", "Null", "NULL", "~"):
+        return None
+    if s in ("true", "True", "TRUE"):
+        return True
+    if s in ("false", "False", "FALSE"):
+        return False
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[1:-1]
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_scalar(tok) for tok in inner.split(",")]
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:i]
+    return line
+
+
+def _fallback_yaml_load(text: str) -> Dict[str, Any]:
+    """Minimal indentation-based YAML subset loader (used only when PyYAML is absent)."""
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        return json.loads(stripped)
+
+    root: Dict[str, Any] = {}
+    stack: List[Tuple[int, Any]] = [(-1, root)]
+    lines = text.splitlines()
+    for idx, raw_line in enumerate(lines):
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        content = cleaned.strip()
+
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+
+        if content.startswith("- "):
+            val_str = content[2:].strip()
+            if not isinstance(parent, list):
+                raise ValueError(f"YAML list item without list container at line {idx + 1}")
+            parent.append(_parse_scalar(val_str))
+            continue
+
+        if ":" not in content:
+            raise ValueError(f"Unsupported YAML syntax at line {idx + 1}: {raw_line!r}")
+        key, val_part = content.split(":", 1)
+        key = key.strip()
+        val_str = val_part.strip()
+
+        if val_str == "":
+            # Peek ahead to determine whether nested container is a list or dict
+            next_is_list = False
+            for nxt in lines[idx + 1 :]:
+                nc = _strip_yaml_comment(nxt).strip()
+                if nc:
+                    next_is_list = nc.startswith("- ")
+                    break
+            container: Any = [] if next_is_list else {}
+            parent[key] = container
+            stack.append((indent, container))
+        else:
+            parent[key] = _parse_scalar(val_str)
+    return root
+
+
+def load_config(path: Union[str, Path]) -> Dict[str, Any]:
+    """Load YAML or JSON config using PyYAML if available, else built-in fallback."""
+    cfg_path = Path(path)
+    text = cfg_path.read_text(encoding="utf-8")
+    if cfg_path.suffix.lower() == ".json":
+        return json.loads(text)
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text)
+        return data if isinstance(data, dict) else {}
+    except ImportError:
+        return _fallback_yaml_load(text)
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
+def resolve_manifest_path(cfg_path: Path, rel_or_abs: str) -> Path:
+    p = Path(rel_or_abs)
+    if p.is_absolute() or p.exists():
+        return p
+    # Resolve relative to repository root (parent of configs/) or cwd
+    candidate = cfg_path.resolve().parent.parent / p
+    if candidate.exists():
+        return candidate
+    return p
+
+
+@torch.no_grad()
+def evaluate_epoch(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    use_amp: bool = False,
+) -> Dict[str, Any]:
+    model.eval()
+    total_mse = 0.0
+    total_nmse = 0.0
+    total_ssim = 0.0
+    total_sobel = 0.0
+    total_contour_err = 0.0
+    total_spec_l2 = 0.0
+    min_intensity = float("inf")
+    neg_pixels = 0
+    total_pixels = 0
+    max_hermitian = 0.0
+    n_samples = 0
+
+    t0 = time.perf_counter()
+    for masks, targets, _ in loader:
+        masks = masks.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
+        bsz = masks.shape[0]
+        if use_amp and device.type == "cuda":
+            with torch.amp.autocast(device_type="cuda", enabled=True):
+                preds = model(masks)
+        else:
+            preds = model(masks)
+
+        total_mse += float(mse(preds, targets).item()) * bsz
+        total_nmse += float(nmse(preds, targets).item()) * bsz
+        total_ssim += float(ssim(preds, targets).item()) * bsz
+        ec = edge_contour_error(preds, targets)
+        total_sobel += ec["sobel_grad_l1"] * bsz
+        total_contour_err += ec["contour_err"] * bsz
+        df = diff_freq_error(preds, targets)
+        total_spec_l2 += df["spectral_rel_l2"] * bsz
+        pv = physical_validity_diagnostics(preds)
+        min_intensity = min(min_intensity, pv["min_intensity"])
+        neg_pixels += int((preds < 0.0).sum().item())
+        total_pixels += int(preds.numel())
+        max_hermitian = max(max_hermitian, pv["hermitian_residual"])
+        n_samples += bsz
+
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    denom = max(n_samples, 1)
+    return {
+        "mse": total_mse / denom,
+        "nmse": total_nmse / denom,
+        "ssim": total_ssim / denom,
+        "sobel_grad_l1": total_sobel / denom,
+        "contour_err": total_contour_err / denom,
+        "spectral_rel_l2": total_spec_l2 / denom,
+        "min_intensity": min_intensity,
+        "neg_fraction": float(neg_pixels) / float(max(total_pixels, 1)),
+        "max_hermitian_residual": max_hermitian,
+        "latency_ms_per_img": elapsed_ms / denom,
+        "num_samples": n_samples,
+    }
+
+
+def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    cfg_path = Path(args.config)
+    cfg = load_config(cfg_path)
+    data_cfg = cfg.get("data", {})
+    graph_cfg = cfg.get("graph", {})
+    model_cfg = dict(cfg.get("model", {}))
+    train_cfg = cfg.get("train", {})
+
+    if args.resist_sigmoid_head is not None:
+        model_cfg["resist_sigmoid_head"] = bool(args.resist_sigmoid_head)
+    if args.target_channel is not None:
+        data_cfg["target_channel"] = args.target_channel
+
+    seed = int(args.seed if args.seed is not None else train_cfg.get("seed", 42))
+    seed_everything(seed)
+    device = resolve_device(args.device)
+    use_amp = bool(args.amp and device.type == "cuda")
+
+    image_size = int(data_cfg.get("image_size", 128))
+    resize_mode = str(data_cfg.get("resize_mode", "area"))
+    target_channel = str(data_cfg.get("target_channel", "litho"))
+    random_shift = bool(data_cfg.get("train_random_shift", False))
+
+    k_cut = int(graph_cfg.get("k_cut", 16))
+    graph = PupilFrequencyGraph(grid_size=image_size, k_cut=k_cut)
+
+    model = build_model(args.model, graph, {"model": model_cfg}).to(device)
+    n_params = count_parameters(model)
+
+    max_train = args.max_train_samples if args.max_train_samples is not None else (4 if args.smoke_test else None)
+    max_val = args.max_val_samples if args.max_val_samples is not None else (2 if args.smoke_test else None)
+    epochs = int(args.epochs if args.epochs is not None else (2 if args.smoke_test else train_cfg.get("epochs", 50)))
+    batch_size = int(args.batch_size if args.batch_size is not None else (2 if args.smoke_test else train_cfg.get("batch_size", 8)))
+    lr = float(args.lr if args.lr is not None else train_cfg.get("lr", 1e-3))
+    weight_decay = float(train_cfg.get("weight_decay", 1e-4))
+    grad_clip = float(train_cfg.get("grad_clip", 1.0))
+    ssim_weight = float(train_cfg.get("ssim_weight", 0.0))
+    num_workers = int(args.num_workers if args.num_workers is not None else train_cfg.get("num_workers", 0))
+
+    train_manifest = resolve_manifest_path(cfg_path, str(data_cfg.get("train_manifest", "")))
+    val_manifest = resolve_manifest_path(cfg_path, str(data_cfg.get("val_manifest", "")))
+
+    if train_manifest.is_file():
+        train_ds = MetalSetDataset(
+            manifest_csv=train_manifest,
+            data_root=args.data_root,
+            target_channel=target_channel,
+            image_size=image_size,
+            resize_mode=resize_mode,
+            random_shift=random_shift,
+            max_samples=max_train,
+        )
+    else:
+        train_ds = MetalSetDataset.from_directory(
+            data_root=args.data_root,
+            target_channel=target_channel,
+            image_size=image_size,
+            resize_mode=resize_mode,
+            random_shift=random_shift,
+            max_samples=max_train or 4,
+        )
+
+    if val_manifest.is_file():
+        val_ds = MetalSetDataset(
+            manifest_csv=val_manifest,
+            data_root=args.data_root,
+            target_channel=target_channel,
+            image_size=image_size,
+            resize_mode=resize_mode,
+            random_shift=False,
+            max_samples=max_val,
+        )
+    else:
+        val_ds = MetalSetDataset.from_directory(
+            data_root=args.data_root,
+            target_channel=target_channel,
+            image_size=image_size,
+            resize_mode=resize_mode,
+            random_shift=False,
+            max_samples=max_val or 2,
+        )
+
+    train_loader = DataLoader(
+        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=(device.type == "cuda")
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=(device.type == "cuda")
+    )
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if hasattr(torch, "amp") else None
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    best_ckpt = out_dir / f"{args.model}_best.pt"
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    best_val_mse = float("inf")
+    history: List[Dict[str, Any]] = []
+    train_start = time.perf_counter()
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        ep_loss = 0.0
+        n_tr = 0
+        ep_t0 = time.perf_counter()
+        for masks, targets, _ in train_loader:
+            masks = masks.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+
+            if use_amp and scaler is not None:
+                with torch.amp.autocast(device_type="cuda", enabled=True):
+                    preds = model(masks)
+                    loss = mse(preds, targets)
+                    if ssim_weight > 0.0:
+                        loss = loss + ssim_weight * (1.0 - ssim(preds, targets))
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                if grad_clip > 0.0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                preds = model(masks)
+                loss = mse(preds, targets)
+                if ssim_weight > 0.0:
+                    loss = loss + ssim_weight * (1.0 - ssim(preds, targets))
+                loss.backward()
+                if grad_clip > 0.0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                optimizer.step()
+
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite training loss encountered at epoch {epoch}: {loss.item()}")
+            bsz = masks.shape[0]
+            ep_loss += float(loss.item()) * bsz
+            n_tr += bsz
+
+        scheduler.step()
+        val_metrics = evaluate_epoch(model, val_loader, device, use_amp=use_amp)
+        ep_sec = time.perf_counter() - ep_t0
+        row = {
+            "epoch": epoch,
+            "train_loss": ep_loss / max(n_tr, 1),
+            "lr": float(scheduler.get_last_lr()[0]),
+            "epoch_sec": ep_sec,
+            **{f"val_{k}": v for k, v in val_metrics.items()},
+        }
+        history.append(row)
+
+        if val_metrics["mse"] < best_val_mse:
+            best_val_mse = val_metrics["mse"]
+            torch.save(
+                {
+                    "model_name": args.model,
+                    "model_state_dict": model.state_dict(),
+                    "config": cfg,
+                    "model_cfg": model_cfg,
+                    "epoch": epoch,
+                    "val_metrics": val_metrics,
+                },
+                best_ckpt,
+            )
+
+        print(
+            f"[Epoch {epoch:03d}/{epochs:03d}] train_loss={row['train_loss']:.6f} "
+            f"val_mse={val_metrics['mse']:.6f} val_nmse={val_metrics['nmse']:.4f} "
+            f"val_ssim={val_metrics['ssim']:.4f} ({ep_sec:.1f}s)"
+        )
+
+    # Run symmetry diagnostics on one validation batch
+    sample_masks, _, _ = next(iter(val_loader))
+    sample_masks = sample_masks[: min(2, sample_masks.shape[0])].to(device)
+    shift_diag = shift_equivariance_error(model, sample_masks, shifts=((3, -5), (-7, 4)))
+    phase_diag = global_phase_invariance_error(model, sample_masks)
+    c2_diag = graph.compute_c2_diagnostics()
+
+    peak_vram_mb = (
+        float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
+        if device.type == "cuda"
+        else 0.0
+    )
+
+    summary = {
+        "model": args.model,
+        "target_channel": target_channel,
+        "image_size": image_size,
+        "k_cut": k_cut,
+        "resist_sigmoid_head": bool(model_cfg.get("resist_sigmoid_head", False)),
+        "num_parameters": n_params,
+        "device": str(device),
+        "amp_enabled": use_amp,
+        "seed": seed,
+        "epochs_completed": epochs,
+        "total_wall_sec": time.perf_counter() - train_start,
+        "peak_vram_mb": peak_vram_mb,
+        "best_val_mse": best_val_mse,
+        "final_val_metrics": history[-1] if history else {},
+        "graph_diagnostics": c2_diag,
+        "shift_equivariance_diag": shift_diag,
+        "global_phase_invariance_diag": phase_diag,
+        "history": history,
+    }
+    metrics_path = out_dir / f"{args.model}_train_metrics.json"
+    metrics_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"Saved metrics to {metrics_path} | best checkpoint: {best_ckpt} | params={n_params:,}")
+    return summary
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Train METHOD-0003 / EXP-0004 FD-GNN & baselines.")
+    p.add_argument("--config", type=str, required=True, help="Path to YAML/JSON config file.")
+    p.add_argument("--data-root", type=str, required=True, help="Path to MetalSet root directory.")
+    p.add_argument(
+        "--model",
+        type=str,
+        required=True,
+        choices=["b0", "b2", "c2_l0", "c2_g1", "c2_g2", "direct_cnn"],
+        help="Model key from EXP-0004 ablation ladder.",
+    )
+    p.add_argument("--output-dir", type=str, default="output/exp0004_runs", help="Output directory for logs/ckpts.")
+    p.add_argument("--epochs", type=int, default=None, help="Override epoch count.")
+    p.add_argument("--batch-size", type=int, default=None, help="Override batch size.")
+    p.add_argument("--lr", type=float, default=None, help="Override learning rate.")
+    p.add_argument("--seed", type=int, default=None, help="Override random seed.")
+    p.add_argument("--device", type=str, default="auto", help="Device: auto, cpu, cuda, cuda:0.")
+    p.add_argument("--amp", action="store_true", help="Enable CUDA AMP (complex/FFT remain fp32-safe).")
+    p.add_argument("--num-workers", type=int, default=None, help="Override DataLoader workers.")
+    p.add_argument("--target-channel", type=str, default=None, choices=["litho", "resist", "printed"])
+    p.add_argument(
+        "--resist-sigmoid-head",
+        dest="resist_sigmoid_head",
+        action="store_true",
+        default=None,
+        help="Enable pointwise learnable sigmoid(a*I+c) calibration (W5 resist probe).",
+    )
+    p.add_argument(
+        "--no-resist-sigmoid-head",
+        dest="resist_sigmoid_head",
+        action="store_false",
+        help="Disable resist sigmoid head.",
+    )
+    p.add_argument("--smoke-test", action="store_true", help="Fast 2-epoch / 4-sample dry run.")
+    p.add_argument("--max-train-samples", type=int, default=None)
+    p.add_argument("--max-val-samples", type=int, default=None)
+    return p
+
+
+def main() -> None:
+    parser = build_argparser()
+    args = parser.parse_args()
+    train_from_args(args)
+
+
+if __name__ == "__main__":
+    main()
