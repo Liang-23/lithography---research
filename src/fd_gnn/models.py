@@ -19,7 +19,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .fft_ops import SOCSFFTRenderer, disable_autocast, mask_to_spectrum, safe_complex_abs
+from .fft_ops import (
+    SOCSFFTRenderer,
+    _promote_complex_dtype,
+    _promote_real_dtype,
+    disable_autocast,
+    mask_to_spectrum,
+    safe_complex_abs,
+)
 from .global_context import ShiftInvariantG1Encoder, ShiftInvariantG2Encoder
 from .graph_builder import PupilFrequencyGraph
 from .layers import Alt1DualStreamLayer, NaiveAttnMaxLayer
@@ -37,7 +44,8 @@ class ResistSigmoidHead(nn.Module):
         self.bias = nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float32))
 
     def forward(self, intensity: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self.scale * intensity + self.bias)
+        with disable_autocast(intensity.device):
+            return torch.sigmoid(self.scale * intensity.to(_promote_real_dtype(intensity.dtype)) + self.bias)
 
 
 class _GraphBuffersMixin(nn.Module):
@@ -87,7 +95,8 @@ class StaticSOCSBaseline(_GraphBuffersMixin):
     def predict_modes_from_spectrum(self, A_full: torch.Tensor) -> torch.Tensor:
         bsz = A_full.shape[0]
         with disable_autocast(A_full.device):
-            b = torch.complex(self.b_real, self.b_imag).unsqueeze(0).expand(bsz, -1, -1)
+            dtype = _promote_real_dtype(self.b_real.dtype)
+            b = torch.complex(self.b_real.to(dtype), self.b_imag.to(dtype)).unsqueeze(0).expand(bsz, -1, -1)
         return b
 
     def predict_modes(self, mask: torch.Tensor) -> torch.Tensor:
@@ -219,6 +228,7 @@ class FDGNNModel(_GraphBuffersMixin):
         return_aux: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
         with disable_autocast(A_full.device):
+            A_full = A_full.to(_promote_complex_dtype(self.mlp_init[0].weight.dtype))
             A_active = self._extract_active(A_full)  # (B, N) complex
             bsz, num_nodes = A_active.shape
             real_dtype = A_active.real.dtype
@@ -281,17 +291,12 @@ class FDGNNModel(_GraphBuffersMixin):
             if self.global_context == "g1":
                 assert isinstance(self.global_encoder, ShiftInvariantG1Encoder)
                 g_m = self.global_encoder(local_feat, self.node_deg)  # (B, d_g)
-                head_in = torch.cat([local_feat, g_m.unsqueeze(1).expand(-1, num_nodes, -1)], dim=-1)
             elif self.global_context == "g2":
                 assert isinstance(self.global_encoder, ShiftInvariantG2Encoder)
                 g_m = self.global_encoder(A_full)  # (B, d_g)
-                head_in = torch.cat([local_feat, g_m.unsqueeze(1).expand(-1, num_nodes, -1)], dim=-1)
             else:
                 g_m = None
-                head_in = local_feat
-
-            modes_ri = self.mode_head(head_in)  # (B, N, 2R)
-            b = torch.complex(modes_ri[..., : self.rank], modes_ri[..., self.rank :])  # (B, N, R)
+            b = self._modes_from_features(local_feat, g_m)
 
         aux: Dict[str, Any] = {}
         if return_aux:
@@ -302,6 +307,29 @@ class FDGNNModel(_GraphBuffersMixin):
                 "g_m": g_m,
             }
         return b, A_active, aux
+
+    def _modes_from_features(self, local_feat: torch.Tensor, g_m: Optional[torch.Tensor]) -> torch.Tensor:
+        with disable_autocast(local_feat.device):
+            head_in = local_feat
+            if g_m is not None:
+                descriptor = g_m.unsqueeze(1).expand(-1, local_feat.shape[1], -1)
+                head_in = torch.cat([local_feat, descriptor], dim=-1)
+            modes_ri = self.mode_head(head_in)
+            return torch.complex(modes_ri[..., : self.rank], modes_ri[..., self.rank :])
+
+    def render_with_shuffled_context(self, aux: Dict[str, Any]) -> torch.Tensor:
+        """Diagnostic only. Rotate g_M by one while holding all local features and A fixed."""
+        g_m = aux["g_m"]
+        if g_m is None or g_m.shape[0] < 2:
+            raise ValueError("Context shuffle requires G1/G2 and at least two masks")
+        with disable_autocast(g_m.device):
+            local_feat = aux["h_inv"]
+            u_k = aux["u_k"]
+            if u_k is not None:
+                local_feat = torch.cat([local_feat, u_k.real, u_k.imag], dim=-1)
+            modes = self._modes_from_features(local_feat, g_m.roll(1, dims=0))
+            intensity = self.renderer(modes, aux["A_active"])
+            return self.resist_head(intensity) if self.resist_head is not None else intensity
 
     def predict_modes_from_spectrum(
         self, A_full: torch.Tensor, return_aux: bool = False
@@ -378,6 +406,7 @@ class NaiveAttnMaxFDGNN(_GraphBuffersMixin):
 
     def _encode_modes_from_spectrum(self, A_full: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         with disable_autocast(A_full.device):
+            A_full = A_full.to(_promote_complex_dtype(self.mlp_init[0].weight.dtype))
             A_active = self._extract_active(A_full)
             bsz, num_nodes = A_active.shape
             real_dtype = A_active.real.dtype

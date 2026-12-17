@@ -14,7 +14,7 @@ import math
 import torch
 import torch.nn as nn
 
-from .fft_ops import disable_autocast, safe_complex_abs
+from .fft_ops import _promote_complex_dtype, _promote_real_dtype, disable_autocast, safe_complex_abs
 
 
 class ShiftInvariantG2Encoder(nn.Module):
@@ -57,6 +57,7 @@ class ShiftInvariantG2Encoder(nn.Module):
     def forward(self, A_full: torch.Tensor) -> torch.Tensor:
         """Encode full complex spectrum (B, H, W) -> per-mask invariant vector (B, d_g)."""
         with disable_autocast(A_full.device):
+            A_full = A_full.to(_promote_complex_dtype(self.conv[0].weight.dtype))
             bsz, h, w = A_full.shape
             real_dtype = A_full.real.dtype
             dev = A_full.device
@@ -73,11 +74,11 @@ class ShiftInvariantG2Encoder(nn.Module):
 
             x = torch.stack([amp, log_amp, power, jx_b, jy_b], dim=1)  # (B, 5, H, W)
 
-        # Conv backbone & per-mask spatial pooling (GroupNorm/LayerNorm never mix across batch)
-        feat = self.conv(x)  # (B, c2, H', W')
-        pool_mean = feat.mean(dim=(-2, -1))
-        pool_max = feat.amax(dim=(-2, -1))
-        return self.head(torch.cat([pool_mean, pool_max], dim=-1))
+            # Keep the descriptor in the same precision as the invariant mode head.
+            feat = self.conv(x)
+            pool_mean = feat.mean(dim=(-2, -1))
+            pool_max = feat.amax(dim=(-2, -1))
+            return self.head(torch.cat([pool_mean, pool_max], dim=-1))
 
 
 class ShiftInvariantG1Encoder(nn.Module):
@@ -100,11 +101,13 @@ class ShiftInvariantG1Encoder(nn.Module):
 
     def forward(self, node_feat: torch.Tensor, node_deg: torch.Tensor) -> torch.Tensor:
         """Read out invariant node features (B, N, in_dim) -> per-mask vector (B, d_g)."""
-        bsz, num_nodes, _ = node_feat.shape
-        if num_nodes == 0:
-            return torch.zeros(bsz, self.d_g, dtype=node_feat.dtype, device=node_feat.device)
-        w = (node_deg.to(device=node_feat.device, dtype=node_feat.dtype) + 1.0).view(1, num_nodes, 1)
-        deg_w_mean = (w * node_feat).sum(dim=1) / w.sum(dim=1).clamp_min(1.0)
-        node_max = node_feat.amax(dim=1)
-        node_sum = node_feat.sum(dim=1) / math.sqrt(float(num_nodes))
-        return self.head(torch.cat([deg_w_mean, node_max, node_sum], dim=-1))
+        with disable_autocast(node_feat.device):
+            node_feat = node_feat.to(_promote_real_dtype(self.head[0].weight.dtype))
+            bsz, num_nodes, _ = node_feat.shape
+            if num_nodes == 0:
+                return node_feat.new_zeros(bsz, self.d_g)
+            w = (node_deg.to(node_feat) + 1.0).view(1, num_nodes, 1)
+            deg_w_mean = (w * node_feat).sum(dim=1) / w.sum(dim=1).clamp_min(1.0)
+            node_max = node_feat.amax(dim=1)
+            node_sum = node_feat.sum(dim=1) / math.sqrt(float(num_nodes))
+            return self.head(torch.cat([deg_w_mean, node_max, node_sum], dim=-1))

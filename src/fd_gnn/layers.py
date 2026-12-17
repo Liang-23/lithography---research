@@ -31,7 +31,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .fft_ops import disable_autocast, safe_complex_abs
+from .fft_ops import _promote_complex_dtype, _promote_real_dtype, disable_autocast, safe_complex_abs
 
 
 def segment_sum(src: torch.Tensor, dst_idx: torch.Tensor, num_nodes: int) -> torch.Tensor:
@@ -45,15 +45,12 @@ def segment_sum(src: torch.Tensor, dst_idx: torch.Tensor, num_nodes: int) -> tor
 
 def segment_complex_sum(src: torch.Tensor, dst_idx: torch.Tensor, num_nodes: int) -> torch.Tensor:
     """Out-of-place complex segment sum: (B, P, C) complex -> (B, N, C) complex."""
-    bsz, n_edges, channels = src.shape
-    real_dtype = src.real.dtype
-    out_r = torch.zeros(bsz, num_nodes, channels, dtype=real_dtype, device=src.device)
-    out_i = torch.zeros(bsz, num_nodes, channels, dtype=real_dtype, device=src.device)
-    if n_edges == 0:
-        return torch.complex(out_r, out_i)
-    out_r = out_r.index_add(1, dst_idx, src.real)
-    out_i = out_i.index_add(1, dst_idx, src.imag)
-    return torch.complex(out_r, out_i)
+    with disable_autocast(src.device):
+        src = src.to(_promote_complex_dtype(src.dtype))
+        return torch.complex(
+            segment_sum(src.real, dst_idx, num_nodes),
+            segment_sum(src.imag, dst_idx, num_nodes),
+        )
 
 
 def segment_max(src: torch.Tensor, dst_idx: torch.Tensor, num_nodes: int) -> torch.Tensor:
@@ -115,9 +112,11 @@ class ComplexLinearNoBias(nn.Module):
             self.lin_i.weight.mul_(scale)
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        out_r = self.lin_r(z.real) - self.lin_i(z.imag)
-        out_i = self.lin_r(z.imag) + self.lin_i(z.real)
-        return torch.complex(out_r, out_i)
+        with disable_autocast(z.device):
+            z = z.to(_promote_complex_dtype(self.lin_r.weight.dtype))
+            out_r = self.lin_r(z.real) - self.lin_i(z.imag)
+            out_i = self.lin_r(z.imag) + self.lin_i(z.real)
+            return torch.complex(out_r, out_i)
 
 
 class Alt1DualStreamLayer(nn.Module):
@@ -222,7 +221,14 @@ class Alt1DualStreamLayer(nn.Module):
         with disable_autocast(h_inv.device):
             bsz, num_nodes, _ = h_inv.shape
             num_pairs = int(pair_k_idx.shape[0])
-            real_dtype = h_inv.dtype
+            # Autocast does not upcast tensors produced in an outer AMP region.
+            real_dtype = _promote_real_dtype(self.mlp_omega[0].weight.dtype)
+            cdtype = _promote_complex_dtype(real_dtype)
+            h_inv = h_inv.to(real_dtype)
+            p_kl = p_kl.to(cdtype)
+            p_abs, p_log = p_abs.to(real_dtype), p_log.to(real_dtype)
+            if z_eq is not None:
+                z_eq = z_eq.to(cdtype)
 
             if num_pairs > 0:
                 h_k = h_inv[:, pair_k_idx, :]  # (B, P, d_inv)
@@ -262,8 +268,9 @@ class Alt1DualStreamLayer(nn.Module):
 
                 agg_sum = segment_sum(m_inv, pair_k_idx, num_nodes)
                 agg_mean = agg_sum / deg_clamped
-                agg_sq_mean = segment_sum(m_inv.square(), pair_k_idx, num_nodes) / deg_clamped
-                agg_var = (agg_sq_mean - agg_mean.square()).clamp_min(1e-12)
+                # Center first to avoid cancellation on nearly equal messages.
+                centered = m_inv - agg_mean[:, pair_k_idx, :]
+                agg_var = (segment_sum(centered.square(), pair_k_idx, num_nodes) / deg_clamped).clamp_min(1e-12)
                 agg_std = torch.sqrt(agg_var) * has_nbr
                 agg_max = segment_max(m_inv, pair_k_idx, num_nodes) * has_nbr
                 agg_attn = segment_sum(alpha_inv.unsqueeze(-1) * m_inv, pair_k_idx, num_nodes)

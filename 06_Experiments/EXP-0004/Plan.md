@@ -3,22 +3,22 @@ schema_version: "1.0"
 id: EXP-0004
 type: experiment-plan
 title: "METHOD-0003 FD-GNN (Alt 1 + Alt 4 SOCS-FFT + Shift-Invariant G2) Real-Data Feasibility and W1–W6 Validation on DATA-0001"
-lifecycle_status: draft
+lifecycle_status: active
 authority_class: working
 authority_scope: preregistration-only
 created_by: ai
 content_origin: ai-assisted
 created_at: 2026-12-15
-updated_at: 2026-12-15
+updated_at: 2026-12-16
 owner: project-lead
-review_status: unreviewed
-reviewed_by:
-approved_by:
-approval_ref:
-approval_status: awaiting-project-lead-approval
+review_status: approved
+reviewed_by: project-lead
+approved_by: project-lead
+approval_ref: "Project-lead explicit approval on 2026-12-16 (PKT-0004 split + EXP-0004/Plan.md freeze + Tier 2 Colab Pro L4 GPU Gate 1 execution)"
+approval_status: approved
 core_alignment: pass
-experiment_state: draft
-plan_frozen_at:
+experiment_state: preregistered
+plan_frozen_at: 2026-12-16
 source_ids: [SRC-0014, SRC-0015, SRC-0016, SRC-0017, SRC-0018]
 data_ids: [DATA-0001]
 evidence_ids: [EV-0007]
@@ -34,7 +34,7 @@ exclude_from_synthesis: false
 
 # `EXP-0004`: `METHOD-0003` FD-GNN (`Alt 1` + `Alt 4` `SOCS-FFT` + Shift-Invariant `G2`) Real-Data Feasibility and `W1`–`W6` Validation — Preregistered Plan
 
-> **Authorization Gate (`AGENTS.md` §11):** This Plan is currently `experiment_state: draft` and `approval_status: awaiting-project-lead-approval`. **Phase C real-dataset training is NOT authorized until the project lead reviews and explicitly approves this Plan** (recording `approved_by`, `approval_ref`, and `plan_frozen_at` in Section 8 prior to the first formal run). Phase B static implementation and Gate 0 unit/dry-run verification (`tests/test_fd_gnn_physics.py`) check mathematical invariants and software plumbing only and establish no empirical performance claims. Per `ADR-0003`, `EXP-0004` evaluates candidate `METHOD-0003` without selecting a persistent project Method or modifying `00_Project_Core/`.
+> **Authorization Gate (`AGENTS.md` §11):** This Plan is **approved and frozen** (`experiment_state: preregistered`, `approval_status: approved`, `plan_frozen_at: 2026-12-16`) following $13/13$ Gate 0 unit/plumbing/dry-run verification PASS (`tests/test_fd_gnn_physics.py`) and explicit project-lead sign-off recorded in Section 8. Any post-freeze deviation must be appended to `06_Experiments/EXP-0004/Run_Log.md` without rewriting this Plan. Per `ADR-0003`, `EXP-0004` evaluates candidate `METHOD-0003` without selecting a persistent project Method or modifying `00_Project_Core/`.
 
 ## 1. Research Questions and Governance Linkage
 
@@ -185,10 +185,10 @@ All evaluation metrics are implemented in pure PyTorch in `src/fd_gnn/metrics.py
 
 ## 8. Freeze Record
 
-- **Plan reviewed by:** *(pending project-lead review)*
-- **Plan approved by:** *(pending project-lead approval)*
-- **Approval reference:** *(awaiting explicit project-lead approval before Phase C training; Phase C is NOT authorized until this field is populated)*
-- **Frozen timestamp:** *(pending approval)*
+- **Plan reviewed by:** `project-lead` (`2026-12-16`)
+- **Plan approved by:** `project-lead` (`2026-12-16`)
+- **Approval reference:** Project-lead explicit approval via TriBody confirmation gate on `2026-12-16` (approving `PKT-0004` split/verification, freezing `EXP-0004/Plan.md`, and authorizing Tier 2 Google Colab Pro `L4 GPU` Gate 1 execution)
+- **Frozen timestamp:** `2026-12-16`
 - **Changes after freeze must be recorded in `Run_Log.md`:** yes
 
 ## 9. Preregistration Checklist
@@ -199,5 +199,5 @@ All evaluation metrics are implemented in pure PyTorch in `src/fd_gnn/metrics.py
 - [x] Code modules (`src/fd_gnn/`), YAML configs (`configs/exp0004_*.yaml`), Colab runner (`notebooks/exp0004_colab_runner.ipynb`), and Gate 0 physics test suite (`tests/test_fd_gnn_physics.py`) are specified.
 - [x] 3-tier compute escalation, stopping rules, and gitignored artifact retention are defined.
 - [x] Forward-only Core scope and end-to-end inference boundary are preserved.
-- [ ] Gate 0 physics/symmetry unit tests and 2-sample dry run verified $100\%$ PASS.
-- [ ] Explicit project-lead review and approval recorded in Section 8 **before** the first Phase C formal training run.
+- [x] Gate 0 physics/symmetry unit tests and 2-sample dry run verified $100\%$ PASS ($13/13$ tests passed on `2026-12-16`, including `PKT-0004`/`PKT-0004B` AMP/fp32, `weights_only=True`, early-stop, shifted-test, $g_M$-shuffle, pilot packaging, and Colab notebook checks).
+- [x] Explicit project-lead review and approval recorded in Section 8 **before** the first Phase C formal training run.

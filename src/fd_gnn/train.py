@@ -21,6 +21,7 @@ import json
 import math
 import random
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -29,6 +30,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from .dataset import MetalSetDataset
+from .fft_ops import mask_to_spectrum
 from .graph_builder import PupilFrequencyGraph
 from .metrics import (
     diff_freq_error,
@@ -41,6 +43,7 @@ from .metrics import (
     ssim,
 )
 from .models import build_model, count_parameters
+from .run_metadata import run_metadata, sha256_file
 
 
 def _parse_scalar(raw: str) -> Any:
@@ -156,7 +159,11 @@ def seed_everything(seed: int) -> None:
 
 def resolve_device(device_arg: str) -> torch.device:
     if device_arg == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device_arg = "cuda" if torch.cuda.is_available() else "cpu"
+    if device_arg.startswith("cuda"):
+        # Disabling autocast alone does not prevent TF32 in the G2 convolutions.
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cudnn.allow_tf32 = False
     return torch.device(device_arg)
 
 
@@ -169,6 +176,54 @@ def resolve_manifest_path(cfg_path: Path, rel_or_abs: str) -> Path:
     if candidate.exists():
         return candidate
     return p
+
+
+def configured_manifests(cfg_path: Path, data_cfg: Dict[str, Any]) -> Dict[str, Path]:
+    """A named split must exist. Only unconfigured splits may use directory fallback."""
+    return {
+        split: resolve_manifest_path(cfg_path, str(data_cfg[f"{split}_manifest"]))
+        for split in ("train", "val", "test")
+        if data_cfg.get(f"{split}_manifest")
+    }
+
+
+@dataclass
+class EarlyStopping:
+    """Select by validation NMSE from epoch 1. Count misses strictly after warm-up."""
+
+    patience: int = 15
+    min_epoch: int = 10
+    enabled: bool = True
+    best_val_nmse: float = float("inf")
+    best_epoch: int = 0
+    bad_epochs: int = 0
+    early_stopped: bool = False
+
+    def __post_init__(self) -> None:
+        if self.patience < 1 or self.min_epoch < 0:
+            raise ValueError("early-stop patience must be positive and min-epoch nonnegative")
+
+    def update(self, epoch: int, val_nmse: float) -> bool:
+        """Return whether this epoch should replace the checkpoint."""
+        if not math.isfinite(val_nmse):
+            raise FloatingPointError(f"Non-finite validation NMSE at epoch {epoch}")
+        if val_nmse < self.best_val_nmse:
+            self.best_val_nmse = val_nmse
+            self.best_epoch = epoch
+            self.bad_epochs = 0
+            return True
+        if self.enabled and epoch > self.min_epoch:
+            self.bad_epochs += 1
+            self.early_stopped = self.bad_epochs >= self.patience
+        return False
+
+
+def save_checkpoint(path: Path, model: torch.nn.Module, **metadata: Any) -> None:
+    """Restrict the checkpoint to plain JSON values and a flat tensor dictionary."""
+    # Normalize e.g. TorchVersion (str subclass), pathlib paths and YAML dates.
+    payload = json.loads(json.dumps(metadata, default=str, allow_nan=False))
+    payload["model_state_dict"] = dict(model.state_dict())
+    torch.save(payload, path)
 
 
 @torch.no_grad()
@@ -196,11 +251,11 @@ def evaluate_epoch(
         masks = masks.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
         bsz = masks.shape[0]
-        if use_amp and device.type == "cuda":
-            with torch.amp.autocast(device_type="cuda", enabled=True):
-                preds = model(masks)
-        else:
+        with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
             preds = model(masks)
+        preds = preds.float()
+        if not torch.isfinite(preds).all():
+            raise FloatingPointError("Non-finite validation prediction")
 
         total_mse += float(mse(preds, targets).item()) * bsz
         total_nmse += float(nmse(preds, targets).item()) * bsz
@@ -253,6 +308,13 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     seed_everything(seed)
     device = resolve_device(args.device)
     use_amp = bool(args.amp and device.type == "cuda")
+    manifests = configured_manifests(cfg_path, data_cfg)
+    provenance = run_metadata(cfg_path, manifests, device)
+    stopping = EarlyStopping(
+        patience=getattr(args, "early_stop_patience", 15),
+        min_epoch=getattr(args, "early_stop_min_epoch", 10),
+        enabled=not (args.smoke_test or getattr(args, "no_early_stop", False)),
+    )
 
     image_size = int(data_cfg.get("image_size", 128))
     resize_mode = str(data_cfg.get("resize_mode", "area"))
@@ -275,12 +337,12 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     ssim_weight = float(train_cfg.get("ssim_weight", 0.0))
     num_workers = int(args.num_workers if args.num_workers is not None else train_cfg.get("num_workers", 0))
 
-    train_manifest = resolve_manifest_path(cfg_path, str(data_cfg.get("train_manifest", "")))
-    val_manifest = resolve_manifest_path(cfg_path, str(data_cfg.get("val_manifest", "")))
+    if epochs <= 0:
+        raise ValueError("--epochs must be positive")
 
-    if train_manifest.is_file():
+    if "train" in manifests:
         train_ds = MetalSetDataset(
-            manifest_csv=train_manifest,
+            manifest_csv=manifests["train"],
             data_root=args.data_root,
             target_channel=target_channel,
             image_size=image_size,
@@ -298,9 +360,9 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             max_samples=max_train or 4,
         )
 
-    if val_manifest.is_file():
+    if "val" in manifests:
         val_ds = MetalSetDataset(
-            manifest_csv=val_manifest,
+            manifest_csv=manifests["val"],
             data_root=args.data_root,
             target_channel=target_channel,
             image_size=image_size,
@@ -327,7 +389,11 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if hasattr(torch, "amp") else None
+    scaler = (
+        torch.amp.GradScaler("cuda", enabled=use_amp)
+        if hasattr(torch.amp, "GradScaler")
+        else torch.cuda.amp.GradScaler(enabled=use_amp)
+    )
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -350,30 +416,20 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             targets = targets.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
 
-            if use_amp and scaler is not None:
-                with torch.amp.autocast(device_type="cuda", enabled=True):
-                    preds = model(masks)
-                    loss = mse(preds, targets)
-                    if ssim_weight > 0.0:
-                        loss = loss + ssim_weight * (1.0 - ssim(preds, targets))
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                if grad_clip > 0.0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 preds = model(masks)
-                loss = mse(preds, targets)
-                if ssim_weight > 0.0:
-                    loss = loss + ssim_weight * (1.0 - ssim(preds, targets))
-                loss.backward()
-                if grad_clip > 0.0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                optimizer.step()
-
+            loss = mse(preds, targets)
+            if ssim_weight > 0.0:
+                loss = loss + ssim_weight * (1.0 - ssim(preds, targets))
             if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite training loss encountered at epoch {epoch}: {loss.item()}")
+                raise FloatingPointError(f"Non-finite training loss at epoch {epoch}: {loss.item()}")
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), grad_clip if grad_clip > 0.0 else float("inf"), error_if_nonfinite=True
+            )
+            scaler.step(optimizer)
+            scaler.update()
             bsz = masks.shape[0]
             ep_loss += float(loss.item()) * bsz
             n_tr += bsz
@@ -390,18 +446,17 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         }
         history.append(row)
 
-        if val_metrics["mse"] < best_val_mse:
-            best_val_mse = val_metrics["mse"]
-            torch.save(
-                {
-                    "model_name": args.model,
-                    "model_state_dict": model.state_dict(),
-                    "config": cfg,
-                    "model_cfg": model_cfg,
-                    "epoch": epoch,
-                    "val_metrics": val_metrics,
-                },
+        best_val_mse = min(best_val_mse, val_metrics["mse"])
+        if stopping.update(epoch, val_metrics["nmse"]):
+            save_checkpoint(
                 best_ckpt,
+                model,
+                model_name=args.model,
+                config=cfg,
+                model_cfg=model_cfg,
+                epoch=epoch,
+                val_metrics=val_metrics,
+                provenance=provenance,
             )
 
         print(
@@ -409,13 +464,17 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             f"val_mse={val_metrics['mse']:.6f} val_nmse={val_metrics['nmse']:.4f} "
             f"val_ssim={val_metrics['ssim']:.4f} ({ep_sec:.1f}s)"
         )
+        if stopping.early_stopped:
+            print(f"Early stop at epoch {epoch}, best validation NMSE at epoch {stopping.best_epoch}.")
+            break
 
     # Run symmetry diagnostics on one validation batch
     sample_masks, _, _ = next(iter(val_loader))
     sample_masks = sample_masks[: min(2, sample_masks.shape[0])].to(device)
     shift_diag = shift_equivariance_error(model, sample_masks, shifts=((3, -5), (-7, 4)))
     phase_diag = global_phase_invariance_error(model, sample_masks)
-    c2_diag = graph.compute_c2_diagnostics()
+    spectrum = mask_to_spectrum(sample_masks)
+    c2_diag = graph.compute_c2_diagnostics(graph.extract_active_spectrum(spectrum), spectrum)
 
     peak_vram_mb = (
         float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
@@ -424,6 +483,8 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     summary = {
+        **provenance,
+        "checkpoint_sha256": sha256_file(best_ckpt),
         "model": args.model,
         "target_channel": target_channel,
         "image_size": image_size,
@@ -433,7 +494,14 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "device": str(device),
         "amp_enabled": use_amp,
         "seed": seed,
-        "epochs_completed": epochs,
+        "smoke_test": args.smoke_test,
+        "epochs_completed": len(history),
+        "early_stop_enabled": stopping.enabled,
+        "early_stop_patience": stopping.patience,
+        "early_stop_min_epoch": stopping.min_epoch,
+        "early_stopped": stopping.early_stopped,
+        "best_epoch": stopping.best_epoch,
+        "best_val_nmse": stopping.best_val_nmse,
         "total_wall_sec": time.perf_counter() - train_start,
         "peak_vram_mb": peak_vram_mb,
         "best_val_mse": best_val_mse,
@@ -444,7 +512,7 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "history": history,
     }
     metrics_path = out_dir / f"{args.model}_train_metrics.json"
-    metrics_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    metrics_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     print(f"Saved metrics to {metrics_path} | best checkpoint: {best_ckpt} | params={n_params:,}")
     return summary
 
@@ -462,6 +530,9 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     p.add_argument("--output-dir", type=str, default="output/exp0004_runs", help="Output directory for logs/ckpts.")
     p.add_argument("--epochs", type=int, default=None, help="Override epoch count.")
+    p.add_argument("--early-stop-patience", type=int, default=15, help="Consecutive validation NMSE misses.")
+    p.add_argument("--early-stop-min-epoch", type=int, default=10, help="Warm-up epochs before counting misses.")
+    p.add_argument("--no-early-stop", action="store_true", help="Disable early stopping (automatic in smoke tests).")
     p.add_argument("--batch-size", type=int, default=None, help="Override batch size.")
     p.add_argument("--lr", type=float, default=None, help="Override learning rate.")
     p.add_argument("--seed", type=int, default=None, help="Override random seed.")

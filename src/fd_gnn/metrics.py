@@ -27,20 +27,25 @@ def _ensure_bhw(x: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"Expected tensor of shape (H,W), (B,H,W), or (B,1,H,W), got {tuple(x.shape)}")
 
 
-def mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """Mean squared error over batch and spatial grid."""
+def mse(pred: torch.Tensor, target: torch.Tensor, *, per_sample: bool = False) -> torch.Tensor:
+    """Mean squared error over the spatial grid, averaged over the batch by default."""
     p = _ensure_bhw(pred).float()
     t = _ensure_bhw(target).float()
+    if per_sample:
+        return (p - t).square().mean(dim=(-2, -1))
     return F.mse_loss(p, t)
 
 
-def nmse(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+def nmse(
+    pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-12, *, per_sample: bool = False
+) -> torch.Tensor:
     """Per-sample normalized MSE averaged across batch."""
     p = _ensure_bhw(pred).float()
     t = _ensure_bhw(target).float()
     num = (p - t).square().sum(dim=(-2, -1))
-    den = t.square().sum(dim=(-2, -1)).clamp_min(eps)
-    return (num / den).mean()
+    den = t.square().sum(dim=(-2, -1)) + eps
+    values = num / den
+    return values if per_sample else values.mean()
 
 
 def _gaussian_kernel_2d(
@@ -61,6 +66,8 @@ def ssim(
     data_range: float = 1.0,
     k1: float = 0.01,
     k2: float = 0.03,
+    *,
+    per_sample: bool = False,
 ) -> torch.Tensor:
     """Pure-PyTorch 2D Gaussian SSIM (Wang et al. 2004), zero external dependencies."""
     p = _ensure_bhw(pred).float().unsqueeze(1)  # (B, 1, H, W)
@@ -88,7 +95,7 @@ def ssim(
     num = (2.0 * mu_pt + c1) * (2.0 * sigma_pt + c2)
     den = (mu_p_sq + mu_t_sq + c1) * (sigma_p_sq + sigma_t_sq + c2)
     ssim_map = num / den.clamp_min(1e-12)
-    return ssim_map.mean()
+    return ssim_map.mean(dim=(1, 2, 3)) if per_sample else ssim_map.mean()
 
 
 def edge_contour_error(

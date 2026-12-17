@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import torch
 from torch.utils.data import DataLoader
@@ -34,8 +35,52 @@ from .metrics import (
     shift_equivariance_error,
     ssim,
 )
-from .models import build_model, count_parameters
-from .train import load_config, resolve_device, resolve_manifest_path
+from .models import FDGNNModel, build_model, count_parameters
+from .run_metadata import run_metadata, sha256_file
+from .train import configured_manifests, load_config, resolve_device
+
+
+TEST_SHIFT_YX = (5, -7)
+
+
+def _per_sample(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    return torch.stack(
+        [metric(pred, target, per_sample=True) for metric in (mse, nmse, ssim)], dim=1
+    )
+
+
+def _summarize(samples: List[torch.Tensor]) -> Dict[str, float]:
+    """Population dispersion over masks, including the last incomplete batch."""
+    values = torch.cat(samples).cpu().double()
+    if not torch.isfinite(values).all():
+        raise FloatingPointError("Non-finite evaluation metric")
+    summary = {}
+    for column, name in enumerate(("mse", "nmse", "ssim")):
+        v = values[:, column]
+        summary[name] = v.mean().item()
+        summary[f"{name}_std"] = v.std(unbiased=False).item()
+    # For even N, torch.median returns only the lower of the two central values.
+    summary["nmse_median"] = values[:, 1].quantile(0.5).item()
+    return summary
+
+
+def _sync_time(device: torch.device) -> float:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    return time.perf_counter()
+
+
+@torch.no_grad()
+def _latency(model: torch.nn.Module, masks: torch.Tensor, use_amp: bool) -> float:
+    """Median steady-state forward latency in ms/image, excluding I/O and diagnostics."""
+    times = []
+    with torch.amp.autocast("cuda", enabled=use_amp):
+        model(masks)  # Warm up this shape.
+        for _ in range(3):
+            t0 = _sync_time(masks.device)
+            model(masks)
+            times.append((_sync_time(masks.device) - t0) * 1000.0 / len(masks))
+    return statistics.median(times)
 
 
 @torch.no_grad()
@@ -77,6 +122,7 @@ def run_w3_sparse_diagnostic(
     }
 
 
+@torch.no_grad()
 def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path)
@@ -84,12 +130,13 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     graph_cfg = cfg.get("graph", {})
     model_cfg = dict(cfg.get("model", {}))
 
-    if args.resist_sigmoid_head is not None:
-        model_cfg["resist_sigmoid_head"] = bool(args.resist_sigmoid_head)
     if args.target_channel is not None:
         data_cfg["target_channel"] = args.target_channel
 
     device = resolve_device(args.device)
+    use_amp = bool(getattr(args, "amp", False) and device.type == "cuda")
+    manifests = configured_manifests(cfg_path, data_cfg)
+    provenance = run_metadata(cfg_path, manifests, device)
     image_size = int(data_cfg.get("image_size", 128))
     resize_mode = str(data_cfg.get("resize_mode", "area"))
     target_channel = str(data_cfg.get("target_channel", "litho"))
@@ -98,15 +145,16 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
     ckpt_data = None
     model_name = args.model
+    checkpoint_sha256 = None
     if args.checkpoint is not None:
-        try:
-            ckpt_data = torch.load(args.checkpoint, map_location=device, weights_only=True)
-        except TypeError:
-            ckpt_data = torch.load(args.checkpoint, map_location=device)
+        checkpoint_sha256 = sha256_file(Path(args.checkpoint))
+        ckpt_data = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         if model_name is None and isinstance(ckpt_data, dict) and "model_name" in ckpt_data:
             model_name = str(ckpt_data["model_name"])
-        if isinstance(ckpt_data, dict) and "model_cfg" in ckpt_data and args.resist_sigmoid_head is None:
+        if isinstance(ckpt_data, dict) and "model_cfg" in ckpt_data:
             model_cfg.update(ckpt_data["model_cfg"])
+    if args.resist_sigmoid_head is not None:
+        model_cfg["resist_sigmoid_head"] = bool(args.resist_sigmoid_head)
     if model_name is None:
         raise ValueError("Must specify --model or provide a --checkpoint containing 'model_name'.")
 
@@ -116,12 +164,9 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         model.load_state_dict(state)
     model.eval()
 
-    split_key = f"{args.split}_manifest"
-    manifest_rel = str(data_cfg.get(split_key, ""))
-    manifest_path = resolve_manifest_path(cfg_path, manifest_rel) if manifest_rel else Path("__missing__")
-    if manifest_path.is_file():
+    if args.split in manifests:
         ds = MetalSetDataset(
-            manifest_csv=manifest_path,
+            manifest_csv=manifests[args.split],
             data_root=args.data_root,
             target_channel=target_channel,
             image_size=image_size,
@@ -144,9 +189,13 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    total_mse = 0.0
-    total_nmse = 0.0
-    total_ssim = 0.0
+    original = []
+    shifted = []
+    shuffle_diffs = []
+    latency_masks = []
+    latency_count = 0
+    latency_times = []
+    radial = {}
     total_sobel = 0.0
     total_contour_mae = 0.0
     total_contour_err = 0.0
@@ -157,38 +206,57 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     max_hermitian = 0.0
     n_samples = 0
 
-    first_batch_masks = None
-    t0 = time.perf_counter()
-    with torch.no_grad():
-        for masks, targets, _ in loader:
-            masks = masks.to(device)
-            targets = targets.to(device)
-            if first_batch_masks is None:
-                first_batch_masks = masks[: min(4, masks.shape[0])].clone()
-            preds = model(masks)
-            bsz = masks.shape[0]
-            total_mse += float(mse(preds, targets).item()) * bsz
-            total_nmse += float(nmse(preds, targets).item()) * bsz
-            total_ssim += float(ssim(preds, targets).item()) * bsz
-            ec = edge_contour_error(preds, targets)
-            total_sobel += ec["sobel_grad_l1"] * bsz
-            total_contour_mae += ec["contour_mae"] * bsz
-            total_contour_err += ec["contour_err"] * bsz
-            df = diff_freq_error(preds, targets)
-            total_spec_l2 += df["spectral_rel_l2"] * bsz
-            pv = physical_validity_diagnostics(preds)
-            min_intensity = min(min_intensity, pv["min_intensity"])
-            neg_pixels += int((preds < 0.0).sum().item())
-            total_pixels += int(preds.numel())
-            max_hermitian = max(max_hermitian, pv["hermitian_residual"])
-            n_samples += bsz
+    for masks, targets, _ in loader:
+        masks = masks.to(device)
+        targets = targets.to(device)
+        bsz = masks.shape[0]
+        if latency_count < 16:
+            latency_masks.append(masks[: 16 - latency_count])
+            latency_count += len(latency_masks[-1])
+        shuffle = isinstance(model, FDGNNModel) and model.global_encoder is not None and bsz >= 2
+        t0 = _sync_time(device)
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            if shuffle:
+                preds, aux = model(masks, return_aux=True)
+            else:
+                preds = model(masks)
+        latency_times.append((_sync_time(device) - t0) * 1000.0 / bsz)
+        preds = preds.float()
+        original.append(_per_sample(preds, targets))
+        if shuffle:
+            # Only the descriptor is permuted. No hooks or persistent changes to the model.
+            delta = (model.render_with_shuffled_context(aux) - preds).flatten(1)
+            rel = delta.norm(dim=1) / preds.flatten(1).norm(dim=1).clamp_min(1e-12)
+            shuffle_diffs.append(torch.stack([delta.abs().mean(1), delta.abs().amax(1), rel], dim=1))
+            del aux
 
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    denom = max(n_samples, 1)
+        shifted_masks = torch.roll(masks, shifts=TEST_SHIFT_YX, dims=(-2, -1))
+        shifted_targets = torch.roll(targets, shifts=TEST_SHIFT_YX, dims=(-2, -1))
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            shifted_preds = model(shifted_masks)
+        shifted.append(_per_sample(shifted_preds.float(), shifted_targets))
+        ec = edge_contour_error(preds, targets)
+        total_sobel += ec["sobel_grad_l1"] * bsz
+        total_contour_mae += ec["contour_mae"] * bsz
+        total_contour_err += ec["contour_err"] * bsz
+        df = diff_freq_error(preds, targets)
+        total_spec_l2 += df["spectral_rel_l2"] * bsz
+        for radius, value in df["radial_eq"].items():
+            radial[radius] = radial.get(radius, 0.0) + value * bsz
+        pv = physical_validity_diagnostics(preds)
+        min_intensity = min(min_intensity, pv["min_intensity"])
+        neg_pixels += int((preds < 0.0).sum().item())
+        total_pixels += int(preds.numel())
+        max_hermitian = max(max_hermitian, pv["hermitian_residual"])
+        n_samples += bsz
 
-    assert first_batch_masks is not None
+    denom = n_samples
+    timing_batch = torch.cat(latency_masks)
+    first_batch_masks = timing_batch[: min(4, args.batch_size)]
+    latency_by_batch = {
+        str(size): _latency(model, timing_batch[:size], use_amp)
+        for size in (1, 16) if size <= len(timing_batch)
+    }
     shift_diag = shift_equivariance_error(model, first_batch_masks)
     phase_diag = global_phase_invariance_error(model, first_batch_masks)
     A_first = mask_to_spectrum(first_batch_masks)
@@ -197,25 +265,35 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     result: Dict[str, Any] = {
+        **provenance,
+        "checkpoint_sha256": checkpoint_sha256,
         "model": model_name,
+        "resist_sigmoid_head": bool(model_cfg.get("resist_sigmoid_head", False)),
+        "amp_enabled": use_amp,
         "split": args.split,
         "target_channel": target_channel,
         "image_size": image_size,
         "k_cut": k_cut,
         "num_parameters": count_parameters(model),
         "num_samples": n_samples,
+        "shifted_test_metrics": {
+            "shift_yx": list(TEST_SHIFT_YX),
+            "num_samples": sum(len(batch) for batch in shifted),
+            **_summarize(shifted),
+        },
         "metrics": {
-            "mse": total_mse / denom,
-            "nmse": total_nmse / denom,
-            "ssim": total_ssim / denom,
+            **_summarize(original),
             "sobel_grad_l1": total_sobel / denom,
             "contour_mae": total_contour_mae / denom,
             "contour_err": total_contour_err / denom,
+            "contour_iou": 1.0 - total_contour_err / denom,
             "spectral_rel_l2": total_spec_l2 / denom,
+            "radial_eq": {str(r): val / denom for r, val in radial.items()},
             "min_intensity": min_intensity,
             "neg_fraction": float(neg_pixels) / float(max(total_pixels, 1)),
             "max_hermitian_residual": max_hermitian,
-            "latency_ms_per_img": elapsed_ms / denom,
+            "latency_ms_per_img": statistics.median(latency_times),
+            "latency_ms_per_img_by_batch": latency_by_batch,
             "peak_vram_mb": (
                 float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
                 if device.type == "cuda"
@@ -227,16 +305,28 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "global_phase_invariance_diag": phase_diag,
     }
 
+    if shuffle_diffs:
+        diffs = torch.cat(shuffle_diffs).cpu().double()
+        result["cross_mask_gm_shuffle_diag"] = {
+            "permutation": "roll(+1) within each batch",
+            "num_samples": len(diffs),
+            "num_batches": len(shuffle_diffs),
+            "mean_abs_diff": diffs[:, 0].mean().item(),
+            "max_abs_diff": diffs[:, 1].max().item(),
+            "mean_rel_l2": diffs[:, 2].mean().item(),
+        }
+
     if args.w3_sparse_diagnostic:
         result["w3_sparse_diagnostic"] = run_w3_sparse_diagnostic(model, graph, first_batch_masks)
 
+    report = json.dumps(result, indent=2, allow_nan=False)
     if args.out_json is not None:
         out_path = Path(args.out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        out_path.write_text(report, encoding="utf-8")
         print(f"Saved evaluation report to {out_path}")
     else:
-        print(json.dumps(result, indent=2))
+        print(report)
     return result
 
 
@@ -257,6 +347,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--max-samples", type=int, default=None)
     p.add_argument("--device", type=str, default="auto")
+    p.add_argument("--amp", action="store_true", help="Enable CUDA AMP outside protected physics paths.")
     p.add_argument("--target-channel", type=str, default=None, choices=["litho", "resist", "printed"])
     p.add_argument("--resist-sigmoid-head", dest="resist_sigmoid_head", action="store_true", default=None)
     p.add_argument("--no-resist-sigmoid-head", dest="resist_sigmoid_head", action="store_false")

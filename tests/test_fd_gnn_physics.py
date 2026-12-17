@@ -6,23 +6,38 @@ Runnable both with pytest (`pytest tests/test_fd_gnn_physics.py`) and standalone
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import math
+import os
+import re
+import statistics
 import sys
+import tarfile
+import tempfile
 import traceback
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, List, Tuple
+from unittest import SkipTest, TestCase, mock
 
 import torch
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for directory in (REPO_ROOT, SRC_DIR):
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
 
+from fd_gnn import evaluate, train
 from fd_gnn.dataset import MetalSetDataset
 from fd_gnn.fft_ops import (
     SOCSFFTRenderer,
     SparsePairRenderer,
+    disable_autocast,
     hermitian_residual,
     mask_to_spectrum,
     reproduce_check_m5_counterexample,
@@ -47,6 +62,7 @@ from fd_gnn.models import (
     count_parameters,
 )
 from fd_gnn.train import load_config
+from scripts import pack_metalset_pilot as pack
 
 
 def _make_synthetic_masks(batch_size: int = 2, grid_size: int = 32, seed: int = 1234) -> torch.Tensor:
@@ -370,20 +386,17 @@ def test_6_real_metalset_2sample_dry_run() -> None:
     assert cfg_256["data"]["image_size"] == 256 and cfg_256["graph"]["k_cut"] == 24
     assert cfg_w5["data"]["target_channel"] == "resist" and cfg_w5["model"]["resist_sigmoid_head"] is True
 
-    data_root = Path(r"D:\project\lithobench-main\work\lithodata.tar\lithodata\MetalSet")
+    root = os.environ.get("METALSET_ROOT")
+    if not root:
+        raise SkipTest("Set METALSET_ROOT to enable the real-PNG dry run.")
+    data_root = Path(root)
     if not data_root.is_dir():
-        print(f"  [SKIP] MetalSet directory not found at {data_root}; skipping real-PNG dry run.")
-        return
+        raise FileNotFoundError(f"METALSET_ROOT does not exist: {data_root}")
 
     manifest_csv = REPO_ROOT / "06_Experiments" / "EXP-0004" / "manifests" / "pilot_train.csv"
-    if manifest_csv.is_file():
-        ds_litho = MetalSetDataset(manifest_csv, data_root, target_channel="litho", image_size=128, max_samples=2)
-        ds_resist = MetalSetDataset(manifest_csv, data_root, target_channel="resist", image_size=128, max_samples=2)
-        source_used = str(manifest_csv.relative_to(REPO_ROOT))
-    else:
-        ds_litho = MetalSetDataset.from_directory(data_root, target_channel="litho", image_size=128, max_samples=2)
-        ds_resist = MetalSetDataset.from_directory(data_root, target_channel="resist", image_size=128, max_samples=2)
-        source_used = "direct_directory_fallback"
+    ds_litho = MetalSetDataset(manifest_csv, data_root, target_channel="litho", image_size=128, max_samples=2)
+    ds_resist = MetalSetDataset(manifest_csv, data_root, target_channel="resist", image_size=128, max_samples=2)
+    source_used = str(manifest_csv.relative_to(REPO_ROOT))
 
     masks_l, tgts_l, stems_l = zip(*[ds_litho[i] for i in range(2)])
     masks_r, tgts_r, stems_r = zip(*[ds_resist[i] for i in range(2)])
@@ -444,6 +457,382 @@ def test_6_real_metalset_2sample_dry_run() -> None:
     )
 
 
+@torch.no_grad()
+def test_7_amp_fp32_symmetry() -> None:
+    """Exercise a real outer autocast region, including its restoration after protected ops."""
+    for backend in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+        torch.manual_seed(7)
+        device = train.resolve_device(backend)
+        low = torch.float16 if backend == "cuda" else torch.bfloat16
+        graph = PupilFrequencyGraph(grid_size=32, k_cut=5)
+        model = FDGNNModel(graph, rank=4, d_inv=16, d_eq=4, d_q=4, d_g=16).to(device).eval()
+        masks = _make_synthetic_masks(seed=101).to(device)
+        reference = model(masks)
+        probe = torch.eye(4, device=device)
+        with torch.amp.autocast(backend, dtype=low):
+            assert (probe @ probe).dtype == low
+            with disable_autocast(device):
+                assert (probe @ probe).dtype == torch.float32
+            assert mask_to_spectrum(masks.to(low)).dtype == torch.complex64
+            assert mask_to_spectrum(masks.double()).dtype == torch.complex128
+            pred, aux = model(masks.to(low), return_aux=True)
+            assert pred.dtype == aux["h_inv"].dtype == aux["g_m"].dtype == torch.float32
+            assert aux["modes"].dtype == aux["A_active"].dtype == aux["u_k"].dtype == torch.complex64
+            assert len(aux["tau_per_layer"]) == 2 and all(t.dtype == torch.complex64 for t in aux["tau_per_layer"])
+            torch.testing.assert_close(pred, reference, rtol=1e-5, atol=1e-7)
+            shifts = shift_equivariance_error(model, masks)
+            phases = global_phase_invariance_error(model, masks)
+            assert max(shifts[k] for k in ("max_mode_rel_l2", "max_spatial_rel_l2", "max_spectral_rel_l2")) < 1e-5, shifts
+            assert max(phases[k] for k in ("max_phase_linf", "max_phase_rel_l2", "max_mode_phase_rel_l2")) < 1e-5, phases
+            assert (probe @ probe).dtype == low
+        assert (probe @ probe).dtype == torch.float32
+
+
+_SYNTHETIC_SPLITS = {"train": 2, "val": 1, "test": 4}
+
+
+def _synthetic_pilot(base: Path) -> Tuple[Path, Path, Path]:
+    """Tiny disjoint CSV splits and asymmetric images for archive and CLI tests."""
+    root, manifests = base / "source", base / "manifests"
+    manifests.mkdir()
+    for channel in pack.CHANNELS.values():
+        (root / channel).mkdir(parents=True)
+    config = {
+        "data": {"image_size": 16, "target_channel": "resist"},
+        "graph": {"k_cut": 3},
+        "model": {"rank": 4, "d_inv": 16, "d_eq": 4, "d_q": 4, "d_g": 16, "resist_sigmoid_head": True},
+        "train": {"num_workers": 0},
+    }
+    index = 0
+    for split, count in _SYNTHETIC_SPLITS.items():
+        path = manifests / f"pilot_{split}.csv"
+        config["data"][f"{split}_manifest"] = str(path)
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["stem", *pack.CHANNELS, "family_id"])
+            for _ in range(count):
+                stem = f"cell{index}"
+                paths = [f"{channel}/{stem}.png" for channel in pack.CHANNELS.values()]
+                writer.writerow([stem, *paths, f"family{index}"])
+                for j, name in enumerate(paths):
+                    img = Image.new("L", (16, 16), 0)
+                    img.paste(255 - 12 * j * index, (index, j, 10 + index, 8 + index))
+                    img.save(root / name)
+                index += 1
+    config_path = base / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    return root, manifests, config_path
+
+
+def test_8_early_stopping_and_smoke() -> None:
+    """Epoch 10 is warm-up. Only a strict NMSE improvement resets consecutive misses."""
+    stop = train.EarlyStopping()
+    assert stop.update(1, 1.0)
+    for epoch in range(2, 25):
+        assert not stop.update(epoch, 1.0)
+        assert stop.bad_epochs == max(0, epoch - 10) and not stop.early_stopped
+    assert not stop.update(25, 1.0) and stop.early_stopped and stop.best_epoch == 1
+    stop = train.EarlyStopping(patience=2)
+    assert stop.update(10, 1.0)
+    assert not stop.update(11, 1.2) and not stop.early_stopped
+    assert stop.update(12, 0.9) and stop.bad_epochs == 0
+    assert not stop.update(13, 0.9) and not stop.early_stopped
+    assert not stop.update(14, 1.1) and stop.early_stopped and stop.best_epoch == 12
+    with TestCase().assertRaises(FloatingPointError):
+        stop.update(15, float("nan"))
+
+    # A zero learning rate guarantees a tied second validation NMSE, even with patience=1.
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _, cfg = _synthetic_pilot(Path(tmp))
+        args = train.build_argparser().parse_args([
+            "--config", str(cfg), "--data-root", str(root), "--model", "b0", "--device", "cpu",
+            "--output-dir", tmp, "--smoke-test", "--lr", "0", "--no-resist-sigmoid-head",
+            "--early-stop-min-epoch", "0", "--early-stop-patience", "1",
+        ])
+        result = train.train_from_args(args)
+        assert result["smoke_test"] and not result["early_stop_enabled"] and not result["early_stopped"]
+        assert result["epochs_completed"] == 2 and result["best_epoch"] == 1
+        assert result["resist_sigmoid_head"] is False
+        saved = torch.load(Path(tmp) / "b0_best.pt", map_location="cpu", weights_only=True)
+        assert saved["epoch"] == 1 and saved["model_cfg"]["resist_sigmoid_head"] is False
+
+
+def _check_sample_statistics(metrics: dict, pred: torch.Tensor, target: torch.Tensor) -> None:
+    """Reference each image separately, independent of loader batch boundaries."""
+    errors = (pred - target).square()
+    reference = {
+        "mse": errors.mean(dim=(-2, -1)).tolist(),
+        "nmse": (errors.sum(dim=(-2, -1)) / (target.square().sum(dim=(-2, -1)) + 1e-12)).tolist(),
+        "ssim": [ssim(p, t).item() for p, t in zip(pred, target)],
+    }
+    for key, values in reference.items():
+        assert math.isclose(metrics[key], statistics.mean(values), rel_tol=1e-5, abs_tol=1e-6)
+        assert math.isclose(metrics[key + "_std"], statistics.pstdev(values), rel_tol=1e-5, abs_tol=1e-6)
+    assert math.isclose(metrics["nmse_median"], statistics.median(reference["nmse"]), rel_tol=1e-5)
+
+
+@torch.no_grad()
+def test_9_weights_only_and_evaluation() -> None:
+    """Round-trip a safe checkpoint and evaluate four samples in uneven 3+1 batches."""
+    torch.manual_seed(31)
+    with tempfile.TemporaryDirectory() as tmp:
+        root, manifests, cfg_path = _synthetic_pilot(Path(tmp))
+        cfg = load_config(cfg_path)
+        graph = PupilFrequencyGraph(grid_size=16, k_cut=3)
+        model = build_model("c2_g2", graph, cfg).eval()
+        checkpoint = Path(tmp) / "c2_g2_best.pt"
+        train.save_checkpoint(
+            checkpoint, model, model_name="c2_g2", model_cfg=cfg["model"],
+            provenance={"version": torch.__version__, "path": cfg_path},
+        )
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        assert saved["provenance"] == {"version": str(torch.__version__), "path": str(cfg_path)}
+        restored = build_model(saved["model_name"], graph, saved["model_cfg"]).eval()
+        restored.load_state_dict(saved["model_state_dict"])
+
+        ds = MetalSetDataset(manifests / "pilot_test.csv", root, target_channel="resist", image_size=16)
+        masks, targets, _ = zip(*ds)
+        masks, targets = torch.stack(masks), torch.stack(targets)
+        preds = model(masks)
+        torch.testing.assert_close(restored(masks), preds, rtol=0, atol=0)
+        out = Path(tmp) / "c2_g2_test_eval.json"
+        args = evaluate.build_argparser().parse_args([
+            "--config", str(cfg_path), "--data-root", str(root), "--device", "cpu",
+            "--checkpoint", str(checkpoint), "--split", "test", "--batch-size", "3",
+            "--w3-sparse-diagnostic", "--resist-sigmoid-head", "--out-json", str(out),
+        ])
+        result = evaluate.evaluate_from_args(args)
+        assert json.loads(out.read_text(encoding="utf-8")) == result
+        assert result["checkpoint_sha256"] == train.sha256_file(checkpoint)
+        assert result["model"] == "c2_g2" and result["resist_sigmoid_head"] is True
+        shifted = result["shifted_test_metrics"]
+        assert shifted["shift_yx"] == [5, -7] and shifted["num_samples"] == result["num_samples"] == 4
+        _check_sample_statistics(result["metrics"], preds, targets)
+        _check_sample_statistics(
+            shifted, model(masks.roll((5, -7), (-2, -1))), targets.roll((5, -7), (-2, -1))
+        )
+        # The singleton tail participates in per-mask metrics, never a self-shuffle.
+        shuffle = result["cross_mask_gm_shuffle_diag"]
+        assert shuffle["num_samples"] == 3 and shuffle["num_batches"] == 1
+        base, aux = model(masks[:3], return_aux=True)
+        delta = (model.render_with_shuffled_context(aux) - base).abs()
+        assert 0 < shuffle["mean_abs_diff"] <= shuffle["max_abs_diff"] and shuffle["mean_rel_l2"] > 0
+        assert math.isclose(shuffle["mean_abs_diff"], delta.mean().item(), rel_tol=1e-5)
+        assert math.isclose(shuffle["max_abs_diff"], delta.max().item(), rel_tol=1e-5)
+        assert 0 <= result["w3_sparse_diagnostic"]["sparse_neg_fraction"] <= 1
+        assert result["metrics"]["latency_ms_per_img_by_batch"]["1"] > 0
+
+
+def test_10_pack_and_extract_pilot() -> None:
+    """Verify the frozen CSV inventory and round-trip a miniature, uncompressed pilot."""
+    frozen, names = pack.read_pilot_manifests()
+    assert frozen["split_counts"] == {"train": 1000, "val": 200, "test": 200}
+    assert frozen["cross_split_family_overlap"] == frozen["cross_split_stem_overlap"] == 0
+    assert len(names) == len(set(names)) == 5600
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pack, "SPLIT_SIZES", _SYNTHETIC_SPLITS):
+        root, manifests, _ = _synthetic_pilot(Path(tmp))
+        archive = Path(tmp) / "pilot.tar"
+        with mock.patch.object(Image, "open", side_effect=AssertionError("Unexpected full decode")):
+            dry = pack.pack_pilot(root, manifest_dir=manifests)
+            assert not archive.exists() and "payload_sha256" not in dry
+            packed = pack.pack_pilot(root, archive, manifests)
+        assert dry["image_size_wh"] == [16, 16] and dry["total_png_files"] == 28
+        assert all(packed[k] == v for k, v in dry.items())
+        decoded = pack.pack_pilot(root, manifest_dir=manifests, verify_decode=True)
+        assert decoded["verify_decode"] and decoded["payload_sha256"] == packed["payload_sha256"]
+        paths = {p.relative_to(root).as_posix() for p in root.rglob("*.png")}
+        assert sum((root / p).stat().st_size for p in paths) == packed["total_png_bytes"]
+        with tarfile.open(archive, "r:") as tar:
+            assert len(tar.getmembers()) == 29 and all(m.isfile() for m in tar)
+            assert set(tar.getnames()) == paths | {"pilot_pack_manifest.json"}
+            assert json.load(tar.extractfile("pilot_pack_manifest.json")) == packed
+        local = Path(tmp) / "local"
+        assert pack.extract_pilot(archive, local, manifests) == packed
+        assert all((local / p).read_bytes() == (root / p).read_bytes() for p in paths)
+        with TestCase().assertRaises(FileExistsError):
+            pack.extract_pilot(archive, local, manifests)
+
+
+def test_11_pilot_rejects_invalid_inputs() -> None:
+    """Check split leakage, path safety, corrupt files and fail-closed publication."""
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pack, "SPLIT_SIZES", _SYNTHETIC_SPLITS):
+        root, manifests, _ = _synthetic_pilot(Path(tmp))
+        val = manifests / "pilot_val.csv"
+        original = val.read_text(encoding="utf-8")
+        for old, new, message in (
+            ("family2", "family0", "cross-split family_id"),
+            ("cell2", "cell0", "cross-split stem"),
+            ("pixelILT/", "../", "unsafe"),
+        ):
+            val.write_text(original.replace(old, new), encoding="utf-8")
+            with TestCase().assertRaisesRegex(ValueError, message):
+                pack.read_pilot_manifests(manifests)
+        val.write_text(original, encoding="utf-8")
+        archive = Path(tmp) / "pilot.tar"
+        pack.pack_pilot(root, archive, manifests)
+        good = archive.read_bytes()
+        png = root / "printed" / "cell6.png"
+        raw = png.read_bytes()
+        for invalid in (b"", b"not a PNG", raw[:24], b"X" + raw[1:], raw[:12] + b"IDAT" + raw[16:],
+                        raw[:16] + bytes(4) + raw[20:], raw[:29] + bytes(4) + raw[33:]):
+            png.write_bytes(invalid)
+            with TestCase().assertRaises(ValueError):
+                pack.pack_pilot(root, manifest_dir=manifests)
+        # A valid IHDR alone cannot vouch for the body. Corrupt the IDAT without altering the header.
+        offset = raw.index(b"IDAT") + 4
+        corrupt = raw[:offset] + bytes([raw[offset] ^ 1]) + raw[offset + 1:]
+        png.write_bytes(corrupt)
+        pack.pack_pilot(root, manifest_dir=manifests)
+        with TestCase().assertRaisesRegex(ValueError, "Unreadable PNG"):
+            pack.pack_pilot(root, archive, manifests, verify_decode=True)
+        assert archive.read_bytes() == good
+        png.unlink()
+        with TestCase().assertRaises(FileNotFoundError):
+            pack.pack_pilot(root, manifest_dir=manifests)
+
+        local = Path(tmp) / "local"
+        archive.write_bytes(good.replace(raw, corrupt, 1))
+        with TestCase().assertRaisesRegex(ValueError, "payload_sha256"):
+            pack.extract_pilot(archive, local, manifests)
+        with tarfile.open(archive, "w") as tar:
+            pack._add_bytes(tar, "../outside.png", raw)
+        with TestCase().assertRaises(ValueError):
+            pack.extract_pilot(archive, local, manifests)
+        assert not local.exists() and not (Path(tmp) / "outside.png").exists()
+
+
+_NOTEBOOK = REPO_ROOT / "notebooks" / "exp0004_colab_runner.ipynb"
+
+
+def test_12_colab_notebook_structure() -> None:
+    """Validate nbformat 4.5 and compile every cell without executing cloud setup."""
+    notebook = json.loads(_NOTEBOOK.read_text(encoding="utf-8"))
+    assert (notebook["nbformat"], notebook["nbformat_minor"]) == (4, 5)
+    assert notebook["metadata"]["kernelspec"]["name"] == "python3"
+    cells = notebook["cells"]
+    assert len(cells) == len({c["id"] for c in cells}) == 7
+    code = []
+    for cell in cells:
+        assert cell["cell_type"] == "code" and isinstance(cell["metadata"], dict)
+        assert cell["execution_count"] is None and cell["outputs"] == []
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cell["id"])
+        source = "".join(cell["source"])
+        assert not re.search(r"\b[A-Za-z]:[\\/]|/Users/|/home/", source)
+        compile(source, cell["id"], "exec")
+        code.append(source)
+    try:
+        import nbformat
+    except ImportError:
+        pass  # Keep standalone Gate 0 usable with the project's runtime dependencies alone.
+    else:
+        nbformat.validate(notebook, version=4, version_minor=5)
+    required = [
+        ("torch.cuda", "get_device_name", "total_memory", "torch.__version__", "torch.version.cuda"),
+        ("feat/fd-gnn-alt1-alt4-g2-exp0004", "clone", "fetch", "rev-parse", "HEAD", '"pip", "install", "-q", "-e", "."'),
+        ("drive.mount", "/content/drive/MyDrive/litho_exp0004/metalset_pilot_1400.tar", "/content/MetalSet",
+         "/content/drive/MyDrive/litho_exp0004/outputs", "extract_pilot", "is_dir()", "colab_env_meta.json"),
+        ("tests/test_fd_gnn_physics.py", "METALSET_ROOT", "returncode", "raise"),
+        ("INCLUDE_C2_G1 = False", "FORCE_RERUN = False", "fd_gnn.train", "fd_gnn.evaluate", "Plan.md"),
+        ("exp0004_w5_resist_probe.yaml", "--no-resist-sigmoid-head", "--resist-sigmoid-head", "direct_cnn"),
+        ("gate1_reports", "gate2_reports", "exp0004_colab_summary.json"),
+    ]
+    for source, tokens in zip(code, required):
+        assert all(token in source for token in tokens), tokens
+
+
+def test_13_colab_gate_control_and_summary() -> None:
+    """Simulate cells 4–7. No shell, Drive, network access or Phase C process is involved."""
+    cells = json.loads(_NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+    gate0, gate1, gate2, summary = ["".join(c["source"]) for c in cells[3:]]
+    commands = []
+
+    def simulate(argv, *, check):
+        assert check and argv[1] == "-m"
+        module = {"fd_gnn.train": train, "fd_gnn.evaluate": evaluate}[argv[2]]
+        args = module.build_argparser().parse_args(argv[3:])
+        commands.append(args)
+        if module is evaluate:
+            report = {
+                "model": args.model,
+                "metrics": {"mse": 0.1, "nmse": 0.2, "nmse_std": 0.03, "nmse_median": 0.19,
+                            "ssim": 0.9, "peak_vram_mb": 701, "latency_ms_per_img": 7.2},
+                "shifted_test_metrics": {"nmse": 0.21},
+                "shift_equivariance_diag": {"max_spatial_rel_l2": 1e-6},
+                "global_phase_invariance_diag": {"max_phase_rel_l2": 2e-6},
+                "num_parameters": 123,
+            }
+            if args.model != "direct_cnn":
+                report["w3_sparse_diagnostic"] = {"sparse_neg_fraction": 0.125}
+            if args.model in ("c2_g1", "c2_g2"):
+                report["cross_mask_gm_shuffle_diag"] = {"mean_abs_diff": 0.015}
+            Path(args.out_json).write_text(json.dumps(report), encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output:
+        shell = mock.Mock()
+        plan = mock.Mock()
+        ns = {
+            "sys": sys, "os": os, "json": json, "subprocess": shell, "Path": lambda path: plan,
+            "DATA_ROOT": Path(tmp) / "data", "OUT_ROOT": Path(tmp), "env_meta": {},
+            "write_json": lambda path, data: path.write_text(json.dumps(data), encoding="utf-8"),
+        }
+        shell.run.return_value.returncode = 1
+        with TestCase().assertRaisesRegex(RuntimeError, "Gate 0"):
+            exec(gate0, ns)
+        assert not ns["GATE0_PASSED"]
+        shell.run.return_value.returncode = 0
+        exec(gate0, ns)
+        assert ns["GATE0_PASSED"] and shell.run.call_args.kwargs["env"]["METALSET_ROOT"] == str(ns["DATA_ROOT"])
+        shell.run.side_effect = simulate
+        with mock.patch.dict(sys.modules, {"yaml": SimpleNamespace(safe_load=json.loads)}):
+            plan.read_text.return_value = '{"experiment_state":"draft"}'
+            with TestCase().assertRaisesRegex(RuntimeError, "Phase C"):
+                exec(gate1, ns)
+            with TestCase().assertRaisesRegex(RuntimeError, "Gate 1"):
+                exec(gate2, ns)
+            assert not commands
+            plan.read_text.return_value = json.dumps({
+                "experiment_state": "preregistered", "approval_status": "approved",
+                "approved_by": "fixture", "approval_ref": "fixture", "plan_frozen_at": "fixture",
+            })
+            exec(gate1, ns)
+            exec(gate2, ns)
+            assert len(commands) == 20
+            assert [a.model for a in commands[:10:2]] == ["b0", "b2", "c2_l0", "c2_g2", "direct_cnn"]
+            assert [(a.model, a.resist_sigmoid_head) for a in commands[10::2]] == [
+                ("b0", False), ("b0", True), ("c2_g2", False), ("c2_g2", True), ("direct_cnn", None),
+            ]
+            assert len({a.out_json for a in commands[1::2]}) == 10
+            for tr, ev in zip(commands[::2], commands[1::2]):
+                assert tr.model == ev.model and tr.config == ev.config and tr.data_root == ev.data_root
+                assert tr.resist_sigmoid_head == ev.resist_sigmoid_head and ev.split == "test"
+                assert ev.w3_sparse_diagnostic and Path(ev.checkpoint) == Path(tr.output_dir) / f"{tr.model}_best.pt"
+                assert Path(ev.out_json) == Path(tr.output_dir) / f"{tr.model}_test_eval.json"
+            exec(gate1, ns)
+            exec(gate2, ns)
+            assert len(commands) == 20  # All ten reports are resumable.
+            exec(summary, ns)
+            aggregate = json.loads((Path(tmp) / "exp0004_colab_summary.json").read_text(encoding="utf-8"))
+            assert len(aggregate["gate1"]) == len(aggregate["gate2"]) == 5
+            row = ns["comparison_row"](aggregate["gate2"][2])
+            assert row["W3 Sparse Neg%"] == 12.5 and row["gM Shuffle Diff"] == 0.015
+            assert ns["comparison_row"](aggregate["gate2"][-1])["W3 Sparse Neg%"] is None
+            for column in ("MSE", "NMSE mean", "NMSE std", "NMSE median", "SSIM", "Shifted NMSE", "ShiftErr",
+                           "PhaseErr", "W3 Sparse Neg%", "gM Shuffle Diff", "VRAM", "ms/img", "Params"):
+                assert column in output.getvalue()
+            exec(gate1.replace("INCLUDE_C2_G1 = False", "INCLUDE_C2_G1 = True"), ns)
+            assert len(commands) == 22 and commands[-1].model == "c2_g1"
+            ns["FORCE_RERUN"] = True
+            exec(gate2, ns)
+            assert len(commands) == 32
+            # A failed repeat must invalidate the previous success flag and block a partial export.
+            shell.run.side_effect = [None, None, RuntimeError("interrupted run")]
+            with TestCase().assertRaisesRegex(RuntimeError, "interrupted run"):
+                exec(gate2, ns)
+            assert len(ns["gate2_reports"]) == 1 and not ns["GATE2_COMPLETE"]
+            with TestCase().assertRaisesRegex(RuntimeError, "Both gates"):
+                exec(summary, ns)
+
+
 def _run_all() -> int:
     tests: List[Tuple[str, Callable[[], None]]] = [
         ("Test 1: Shift Equivariance (C2 0*Delta/1*Delta & B2 W1 Violation)", test_1_shift_equivariance_c2_and_b2_violation),
@@ -452,14 +841,25 @@ def _run_all() -> int:
         ("Test 4: Alt 4 SOCS-FFT Validity & Check M5 N=4 Counterexample", test_4_alt4_socs_fft_validity_and_check_m5_counterexample),
         ("Test 5: Guarded Edge Cases & Full Wirtinger Gradient Audit", test_5_guarded_edge_cases_and_wirtinger_gradients),
         ("Test 6: Real MetalSet 2-Sample Dry Run (litho + resist) & Config Audit", test_6_real_metalset_2sample_dry_run),
+        ("Test 7: AMP/fp32 Protection & Symmetry", test_7_amp_fp32_symmetry),
+        ("Test 8: Early Stopping Boundaries & Smoke Override", test_8_early_stopping_and_smoke),
+        ("Test 9: Weights-only Checkpoint & Per-mask Evaluation", test_9_weights_only_and_evaluation),
+        ("Test 10: Pilot Packaging & Extraction", test_10_pack_and_extract_pilot),
+        ("Test 11: Pilot Corruption, Split & Path Checks", test_11_pilot_rejects_invalid_inputs),
+        ("Test 12: Colab Notebook Format & Cell Structure", test_12_colab_notebook_structure),
+        ("Test 13: Colab Gate Control, Resume & Summary", test_13_colab_gate_control_and_summary),
     ]
     passed = 0
     failed = 0
+    skipped = 0
     for title, fn in tests:
         try:
             fn()
             print(f"[PASS] {title}")
             passed += 1
+        except SkipTest as exc:
+            print(f"[SKIP] {title} ({exc})")
+            skipped += 1
         except Exception:
             print(f"[FAIL] {title}")
             traceback.print_exc()
@@ -480,7 +880,7 @@ def _run_all() -> int:
         f"C2_no_dc={c2_128['C2_no_dc']:.4f}"
     )
 
-    print(f"\nSummary: {passed}/{len(tests)} tests passed, {failed} failed.")
+    print(f"\nSummary: {passed}/{len(tests)} tests passed, {failed} failed, {skipped} skipped.")
     return 0 if failed == 0 else 1
 
 

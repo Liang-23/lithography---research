@@ -24,13 +24,14 @@ import torch.nn as nn
 
 
 def disable_autocast(device: torch.device):
-    """Return a context manager disabling AMP autocast safely across PyTorch versions."""
-    dev_type = device.type
-    if dev_type in ("cuda", "cpu", "xpu", "mps") and hasattr(torch, "amp"):
+    """Never silently fall back to mixed precision on CPU or CUDA."""
+    if device.type in ("cpu", "cuda"):
+        return torch.amp.autocast(device_type=device.type, enabled=False)
+    if device.type in ("xpu", "mps"):
         try:
-            return torch.amp.autocast(device_type=dev_type, enabled=False)
-        except Exception:
-            return contextlib.nullcontext()
+            return torch.amp.autocast(device_type=device.type, enabled=False)
+        except (RuntimeError, ValueError):  # Older backends without AMP
+            pass
     return contextlib.nullcontext()
 
 
@@ -43,7 +44,7 @@ def _promote_real_dtype(dtype: torch.dtype) -> torch.dtype:
 
 def _promote_complex_dtype(dtype: torch.dtype) -> torch.dtype:
     """Promote complex inputs to complex64 or preserve complex128."""
-    if dtype == torch.complex128:
+    if dtype in (torch.float64, torch.complex128):
         return torch.complex128
     return torch.complex64
 
@@ -54,8 +55,10 @@ def safe_complex_abs(z: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     Computes sqrt(Re(z)^2 + Im(z)^2 + eps^2) - eps, clamped at >= 0.
     Exact 0 at z=0 (with derivative 0/(2*eps) = 0) and exact |z| to O(eps) elsewhere.
     """
-    mag_sq = z.real.square() + z.imag.square()
-    return (torch.sqrt(mag_sq + (eps * eps)) - eps).clamp_min(0.0)
+    with disable_autocast(z.device):
+        z = z.to(_promote_complex_dtype(z.dtype))
+        mag_sq = z.real.square() + z.imag.square()
+        return (torch.sqrt(mag_sq + (eps * eps)) - eps).clamp_min(0.0)
 
 
 def mask_to_spectrum(mask: torch.Tensor) -> torch.Tensor:
@@ -181,11 +184,7 @@ class SOCSFFTRenderer(nn.Module):
             Strictly real, nonnegative intensity I of shape (B, H, W) (or tuple with I_pad).
         """
         with disable_autocast(b.device):
-            target_cdtype = (
-                torch.complex128
-                if (b.dtype == torch.complex128 or A_active.dtype == torch.complex128)
-                else torch.complex64
-            )
+            target_cdtype = _promote_complex_dtype(torch.promote_types(b.dtype, A_active.dtype))
             b_c = b.to(target_cdtype)
             a_c = A_active.to(target_cdtype)
             real_dtype = torch.float64 if target_cdtype == torch.complex128 else torch.float32
@@ -327,8 +326,10 @@ class SparsePairRenderer(nn.Module):
         return_spectrum: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Render complex spatial intensity from modes b (B, N, R) and spectrum A_active (B, N)."""
-        psi_active = b * A_active.unsqueeze(-1)
-        return self.render_from_psi(psi_active, return_spectrum=return_spectrum)
+        with disable_autocast(b.device):
+            cdtype = _promote_complex_dtype(torch.promote_types(b.dtype, A_active.dtype))
+            psi_active = b.to(cdtype) * A_active.to(cdtype).unsqueeze(-1)
+            return self.render_from_psi(psi_active, return_spectrum=return_spectrum)
 
 
 def reproduce_check_m5_counterexample() -> Dict[str, object]:

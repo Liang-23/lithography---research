@@ -13,7 +13,7 @@ reviewed_by:
 approved_by:
 approval_ref:
 created_at: 2026-08-26
-updated_at: 2026-12-15
+updated_at: 2026-12-16
 core_alignment: pass
 exclude_from_synthesis: true
 ---
@@ -24,7 +24,7 @@ This file contains bounded actions, not an open-ended idea list. An action may b
 
 ## Current next step
 
-`NA-0013` is the active **proposed** next step: the project lead reviews and explicitly approves `06_Experiments/EXP-0004/Plan.md` (after verifying Gate 0 Phase B physics/symmetry tests in `tests/test_fd_gnn_physics.py`) and launches Phase C real-dataset validation of `METHOD-0003` across Tier 1 (local RTX 4060) / Tier 2 (Google Colab via `notebooks/exp0004_colab_runner.ipynb`) / Tier 3 (advisor Linux GPU server). `NA-0011` and `NA-0012` are completed at the conceptual specification level and merged into specified candidate `METHOD-0003`. `NA-0010` remains blocked for separate Architecture 3. No Method is selected, no ADR created, and Phase C training is NOT authorized until `EXP-0004/Plan.md` is approved.
+`NA-0013` is the active **in-progress** next step (approved `2026-12-16`): `06_Experiments/EXP-0004/Plan.md` has passed Gate 0 ($13/13$ tests PASS) and been explicitly approved and frozen (`experiment_state: preregistered`), with `06_Experiments/EXP-0004/Run_Log.md` initialized for Tier 2 Google Colab Pro (`L4 GPU`) Gate 1 execution via `notebooks/exp0004_colab_runner.ipynb`. `NA-0011` and `NA-0012` are completed at the conceptual specification level and merged into specified candidate `METHOD-0003`. `NA-0010` remains blocked for separate Architecture 3. No Method is selected, no ADR created, and no Core file modified.
 
 ## NA-0001 — Review governance skeleton
 
@@ -145,7 +145,7 @@ This file contains bounded actions, not an open-ended idea list. An action may b
 
 ## NA-0013 — Review and approve EXP-0004/Plan.md and launch Phase C real-dataset validation
 
-- **Status:** proposed (active next step; Phase C training NOT yet authorized)
+- **Status:** in-progress (approved and frozen `2026-12-16`; Tier 2 Colab Pro `L4 GPU` Gate 1 execution authorized)
 - **Owner:** project lead (Plan review and approval), with compute execution across Tier 1–3
 - **Date:** 2026-12-15
 - **Trigger:** Advisor feasibility review sign-off to validate `METHOD-0003` on real `DATA-0001` (`MetalSet`) data, completion of `NA-0011` and `NA-0012` into specified `METHOD-0003`, portable relative-path family-grouped manifest freeze under `06_Experiments/EXP-0004/manifests/`, and Phase B implementation (`src/fd_gnn/`) with Gate 0 physics/symmetry unit tests (`tests/test_fd_gnn_physics.py`).
