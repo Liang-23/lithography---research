@@ -8,7 +8,7 @@ authority_scope: method-index-only
 created_by: ai
 content_origin: ai-assisted
 created_at: 2026-08-26
-updated_at: 2026-12-15
+updated_at: 2026-12-17
 review_status: unreviewed
 core_alignment: pass
 exclude_from_synthesis: false
@@ -20,4 +20,4 @@ exclude_from_synthesis: false
 |---|---|---|---|---|---|---|---|---|
 | METHOD-0001 | Architecture 3: kernel-predicting differentiable optical renderer | candidate | HYP-0001, HYP-0002 | — | DATA-0001 | — | project-lead | 2026-09-21 |
 | METHOD-0002 | Frequency Difference Neural Interaction Graph (FD-NIG) | candidate | — | — | DATA-0001 | — | project-lead | 2026-10-11 |
-| METHOD-0003 | Mask-conditioned Effective Mode FD-GNN | specified (candidate / draft) | — | — | DATA-0001 (EXP-0004 manifests frozen) | — | project-lead | 2026-12-15 |
+| METHOD-0003 | Mask-conditioned Effective Mode FD-GNN | tested (candidate / draft; EXP-0004 completed) | — | — | DATA-0001 (EXP-0004 pilot tested) | — | project-lead | 2026-12-17 |

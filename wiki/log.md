@@ -3,7 +3,7 @@ title: "Wiki Log"
 type: operation-log
 authority_class: derived
 authority_scope: wiki-audit-only
-last_updated: 2026-12-15
+last_updated: 2026-12-17
 ---
 
 # Wiki Log
@@ -248,3 +248,11 @@ Append-only chronological record of wiki operations.
 - **Reused / left unchanged:** Reused existing source notes ([[neural-message-passing-for-quantum-chemistry|Neural Message Passing for Quantum Chemistry]], [[how-powerful-are-graph-neural-networks|How Powerful are Graph Neural Networks?]], [[deep-sets|Deep Sets]]) and concept notes ([[Forward Computational Lithography Simulation]], [[Physics Knowledge Integration]], [[Neural Representation Learning]], [[Output-level Physical Correction]], [[Physics-defined Solution Space Projection]], [[Projection-based Knowledge Distillation]]); created no redundant new concept pages.
 - **Authority and epistemic boundaries preserved:** `METHOD-0003` remains `specified` (`draft` / `candidate-method-only`, NOT `selected` or `tested`); `EXP-0004` remains `draft` awaiting project-lead approval (Phase C training not authorized); `SRC-0016`–`SRC-0018` remain unaudited background; `EV-0007` remains `unverified`; `DATA-0001` lacks optical conditions $\alpha$; `METHOD-0001` and `METHOD-0002` remain independent; no ADR or `00_Project_Core/` change was made.
 - **Validation:** Verified with `tools/health.py` (zero cross-plane edges, zero new broken wikilinks, `.obsidian/graph.json` scope `path:wiki -file:index -file:log` intact), Obsidian MathJax delimiter/backtick checks, and language-preservation checks. No visual Graph generation was performed.
+
+## [2026-12-17] sync | EXP-0004 Gate 0/1/2 Empirical Results Projection
+
+- **Projection outcome: `projected`.** Updated [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] and [[overview|Overview]] with bounded empirical observations and separated interpretations from completed `EXP-0004` (`RUN-EXP-0004-000`–`010` on Tier 2 Colab Pro `NVIDIA L4`, `seed=42`).
+- **Canonical delta used (non-clickable references):** `06_Experiments/EXP-0004/Run_Log.md`, `06_Experiments/EXP-0004/Result.md`, `06_Experiments/Experiment_Register.md`, `05_Method_Design/METHOD-0003_Mask_Conditioned_Effective_Mode_FD_GNN.md`, `05_Method_Design/Method_Register.md`, `08_Project_Status/Current_State.md`, `08_Project_Status/Next_Action.md`.
+- **Changed human-readable meaning:** Recorded real-data verification of `W1`–`W6` on `DATA-0001`: `c2_g2` achieved $18.0\times$ lower `litho` `NMSE` than parameter-matched `DirectCNN` ($0.0129\%$ vs. $0.2321\%$), $-16.17\%$ vs. static `B0`, $-23.03\%$ vs. `c2_l0`, exact $1\Delta$ shift equivariance ($1.41 \times 10^{-7}$), and $0.00\%$ negative intensity (vs. $31.12\%$ for `SparsePairRenderer`); on nonlinear `resist`, `c2_g2` cut `B0` `NMSE` by $-74.01\%$ ($25.22\% \to 6.56\%$) and reached $90.59\%$ `contour_iou` with scalar sigmoid (exposing a $0.0547$ sigmoid bias floor), while `DirectCNN` led `resist` pixel accuracy ($0.46\%$ `NMSE`, $3.95\%$ shift error), clarifying aerial-vs.-resist stage differentiation.
+- **Authority and epistemic boundaries preserved:** `METHOD-0003` advanced `specified` $\to$ `tested` (`draft` / `candidate-method-only`, NOT `selected`); `EXP-0004` is `completed` (single-seed pilot, NOT `verified`); `EV-0007` remains `unverified`; `DATA-0001` lacks optical parameters $\alpha$; no ADR or `00_Project_Core/` change was made.
+- **Validation:** Verified with `tools/health.py` (zero cross-plane edges, zero new broken wikilinks, `.obsidian/graph.json` scope intact), Obsidian MathJax checks, and language preservation (`passed`). No visual Graph generation was performed.

@@ -13,7 +13,7 @@ reviewed_by:
 approved_by:
 approval_ref:
 created_at: 2026-08-26
-updated_at: 2026-12-16
+updated_at: 2026-12-17
 core_alignment: pass
 exclude_from_synthesis: true
 ---
@@ -24,7 +24,7 @@ This file contains bounded actions, not an open-ended idea list. An action may b
 
 ## Current next step
 
-`NA-0013` is the active **in-progress** next step (approved `2026-12-16`): `06_Experiments/EXP-0004/Plan.md` has passed Gate 0 ($13/13$ tests PASS) and been explicitly approved and frozen (`experiment_state: preregistered`), with `06_Experiments/EXP-0004/Run_Log.md` initialized for Tier 2 Google Colab Pro (`L4 GPU`) Gate 1 execution via `notebooks/exp0004_colab_runner.ipynb`. `NA-0011` and `NA-0012` are completed at the conceptual specification level and merged into specified candidate `METHOD-0003`. `NA-0010` remains blocked for separate Architecture 3. No Method is selected, no ADR created, and no Core file modified.
+`NA-0014` is the active **proposed** next step: review `06_Experiments/EXP-0004/Result.md` with the advisor and decide the next experimental milestone (e.g., dataset RAM caching + 3-seed confirmation / $256 \times 256$ scale-up, designing a properly initialized shift-equivariant nonlinear resist readout stage atop `FD-GNN` aerial intensity to close the `resist` gap vs. `DirectCNN`, and/or acquiring physics-rich `M3D` / variable-$\alpha$ data). `NA-0013` is **completed** (`EXP-0004` Gate 0/1/2 all $10$ formal pilot runs finished on Tier 2 Colab Pro `L4 GPU`; `METHOD-0003` updated to `tested` candidate/draft). `NA-0010` remains blocked for separate Architecture 3. No Method is selected, no ADR created, and no Core file modified.
 
 ## NA-0001 — Review governance skeleton
 
@@ -145,7 +145,7 @@ This file contains bounded actions, not an open-ended idea list. An action may b
 
 ## NA-0013 — Review and approve EXP-0004/Plan.md and launch Phase C real-dataset validation
 
-- **Status:** in-progress (approved and frozen `2026-12-16`; Tier 2 Colab Pro `L4 GPU` Gate 1 execution authorized)
+- **Status:** completed (`2026-12-17`; all $10$ preregistered Gate 1 `litho` and Gate 2 `resist` pilot runs finished on Tier 2 Colab Pro `L4 GPU`, logged in `06_Experiments/EXP-0004/Run_Log.md` and `Result.md`)
 - **Owner:** project lead (Plan review and approval), with compute execution across Tier 1–3
 - **Date:** 2026-12-15
 - **Trigger:** Advisor feasibility review sign-off to validate `METHOD-0003` on real `DATA-0001` (`MetalSet`) data, completion of `NA-0011` and `NA-0012` into specified `METHOD-0003`, portable relative-path family-grouped manifest freeze under `06_Experiments/EXP-0004/manifests/`, and Phase B implementation (`src/fd_gnn/`) with Gate 0 physics/symmetry unit tests (`tests/test_fd_gnn_physics.py`).
@@ -156,3 +156,17 @@ This file contains bounded actions, not an open-ended idea list. An action may b
 - **Prerequisites before first Phase C run:** Gate 0 (`tests/test_fd_gnn_physics.py` + 2-sample dry run) $100\%$ PASS, verified `06_Experiments/EXP-0004/manifests/manifest_audit.json` (`cross_split_family_overlap == 0`), and explicit project-lead approval recorded in `06_Experiments/EXP-0004/Plan.md` §8.
 - **Completion condition:** Approved `EXP-0004/Plan.md` frozen; all Phase C runs (including any failures or deviations) appended to `06_Experiments/EXP-0004/Run_Log.md`; objective metrics separated from interpretation in `06_Experiments/EXP-0004/Result.md`; empirical go/no-go evidence reported against `B0`, `B2`, and `DirectCNN`.
 - **Scope & governance limits:** Experiment-local candidate evaluation only per `ADR-0003`; no `00_Project_Core/` modification, no automatic Method selection (requires a separate accepted ADR after verified results), no promotion of unaudited sources, and full preservation of `EV-0007` epistemic boundaries on `DATA-0001`.
+
+
+## NA-0014 — Advisor review of `EXP-0004/Result.md` and next experimental milestone selection
+
+- **Status:** proposed (active next step)
+- **Owner:** project lead (advisor presentation and scope decision), with Codex/Antigravity support for approved follow-on engineering
+- **Date:** 2026-12-17
+- **Trigger:** Completion of `EXP-0004` Gate 0/1/2 single-seed ($128 \times 128$) pilot runs on `DATA-0001` showing strong aerial (`litho`) superiority of `c2_g2` ($18.0\times$ lower `NMSE` than `DirectCNN`, $-16.2\%$ vs. `b0`, $-23.0\%$ vs. `c2_l0`, $1.41 \times 10^{-7}$ shift equivariance), strong `-74.0%` `resist` `NMSE` reduction over `b0`, and an identified `resist` gap vs. `DirectCNN` driven by quadratic `SOCS-FFT` bandlimit + slow 2-scalar sigmoid bias convergence.
+- **Purpose:** Review `06_Experiments/EXP-0004/Result.md` with the advisor and select the next bounded milestone among:
+  1. Adding optional pre-resized RAM/SSD caching to `MetalSetDataset` (removing the ~$58\,\mathrm{s/epoch}$ CPU PNG bottleneck) and running 3-seed confirmation (`42`, `123`, `456`) and/or $256 \times 256$ (`K_cut=24`) scale-up;
+  2. Designing and preregistering (`EXP-0005`) a shift-equivariant nonlinear resist stage (fixing the scalar-sigmoid background floor or testing a lightweight circular-padded resist readout downstream of `FD-GNN` aerial intensity) to test whether exact symmetry + `DirectCNN`-level `resist` accuracy can be achieved simultaneously;
+  3. Acquiring or simulating thick-mask (`M3D`) or variable-optical-condition ($\alpha$) lithography data to evaluate `METHOD-0003` beyond `DATA-0001`'s single fixed condition.
+- **Completion condition:** Project lead selects the next bounded follow-on action and, if strategic Method selection is ever sought, initiates a separate `ADR-####` after multi-seed verification.
+- **Scope & governance limits:** Forward-only Core scope; no automatic promotion of `METHOD-0003` to `selected` and no `00_Project_Core/` modification.

@@ -8,7 +8,7 @@ authority_scope: human-readable-wiki-only
 canonical_refs:
   - "00_Project_Core/Project_Overview.md"
   - "00_Project_Core/Research_Requirement.md"
-last_updated: 2026-12-15
+last_updated: 2026-12-17
 ---
 .
 # 2-3nm litho Overview
@@ -46,7 +46,7 @@ Within that family, [[Output-level Physical Correction]] may use [[Physics-defin
 
 ## Current design exploration (unselected)
 
-A separate draft synthesis [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] tracks the 2026-12-15 converged specification of candidate `METHOD-0003` (`method_state: specified`, `draft` / `candidate-method-only`). Within the strict three-node frequency-difference graph $(F_k, P_{k,l}, D_q)$ with $q = k - l$ routing, it combines an `Alt 1` Dual-Stream equivariant MPNN and bidirectional $D_q$ 4-point trispectrum contraction with a Shift-Invariant `G2` per-mask full-spectrum side-channel, while decoupling sparse internal message passing from an exact $2\times$ frequency zero-padded `Alt 4` `SOCS-FFT` optical renderer; real-data feasibility and `W1`–`W6` validation (including mandatory static baseline `B0` and a conditional `resist` nonlinearity probe) are drafted in `EXP-0004` on family-grouped `DATA-0001` (`MetalSet`) manifests. This remains an **unselected, untested candidate** (`EXP-0004` awaits project-lead approval before Phase C training; `DATA-0001` lacks optical conditions $\alpha$ and `EV-0007` remains `unverified`), not a Core change, selected Method, or verified superiority claim. The existing output-correction candidate family remains separately recorded.
+A separate draft synthesis [[fd-gnn-effective-mode-feature-aggregation|FD-GNN Effective Mode Feature Aggregation]] tracks candidate `METHOD-0003` (`method_state: tested`, `draft` / `candidate-method-only`). Within the strict three-node frequency-difference graph $(F_k, P_{k,l}, D_q)$ with $q = k - l$ routing, it combines an `Alt 1` Dual-Stream equivariant MPNN and bidirectional $D_q$ 4-point trispectrum contraction with a Shift-Invariant `G2` per-mask full-spectrum side-channel, while decoupling sparse internal message passing from an exact $2\times$ frequency zero-padded `Alt 4` `SOCS-FFT` optical renderer. Single-seed ($128 \times 128$) `EXP-0004` pilot runs on family-disjoint `DATA-0001` (`MetalSet`) splits completed on `2026-12-17` (`06_Experiments/EXP-0004/Result.md`): on `litho`, `c2_g2` cut `NMSE` by $18.0\times$ vs. parameter-matched `DirectCNN`, $-16.2\%$ vs. static `B0`, and $-23.0\%$ vs. `c2_l0` with exact $1.41 \times 10^{-7}$ shift equivariance and $0.00\%$ negative intensity (vs. $31.12\%$ negative pixels for sparse rendering); on nonlinear `resist`, `c2_g2` cut `B0` `NMSE` by $-74.0\%$ ($25.22\% \to 6.56\%$) while trailing `DirectCNN` ($0.46\%$), highlighting stage differentiation between optical aerial imaging and nonlinear resist thresholding. This remains an **unselected tested candidate** (single seed, single implicit optical condition, `EV-0007` unverified), not a Core change or strategic selection. The existing output-correction candidate family remains separately recorded.
 
 ## Unresolved questions
 

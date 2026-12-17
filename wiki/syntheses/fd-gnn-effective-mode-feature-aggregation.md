@@ -8,15 +8,17 @@ authority_scope: human-readable-wiki-only
 created_by: ai
 content_origin: ai-assisted
 created_at: 2026-10-14
-updated_at: 2026-12-15
+updated_at: 2026-12-17
 review_status: unreviewed
 core_alignment: pass
-epistemic_boundary: "candidate-method-only; METHOD-0003 specified/draft (not selected or tested); EXP-0004 draft awaiting project-lead approval; SRC-0016–SRC-0018 unaudited background; EV-0007 unverified; DATA-0001 lacks optical conditions alpha"
+epistemic_boundary: "candidate-method-only; METHOD-0003 tested/draft (EXP-0004 single-seed pilot completed 2026-12-17, NOT selected); SRC-0016–SRC-0018 unaudited background; EV-0007 unverified; DATA-0001 lacks optical conditions alpha"
 canonical_refs:
   - "08_Project_Status/FD_GNN_Effective_Mode_Progress_Review_2026-10-14.md"
   - "08_Project_Status/FD_GNN_Global_Context_Candidates_2026-10-14.md"
   - "05_Method_Design/METHOD-0003_Mask_Conditioned_Effective_Mode_FD_GNN.md"
   - "06_Experiments/EXP-0004/Plan.md"
+  - "06_Experiments/EXP-0004/Run_Log.md"
+  - "06_Experiments/EXP-0004/Result.md"
   - "02_Evidence/DATA-0001_MetalSet_PixelILT_Litho.md"
 source_ids: [SRC-0014, SRC-0015, SRC-0016, SRC-0017, SRC-0018]
 data_ids: [DATA-0001]
@@ -32,10 +34,10 @@ decision_ids: []
 
 > **派生说明与非权威边界：** 本页是面向人类阅读的 Wiki 综合笔记（`authority_class: derived`），不构成 Verified Evidence，亦不改变项目范围或方法选择状态。
 
-2026-12-15 在导师可行性评审后，候选方法 `METHOD-0003`（Mask-conditioned Effective Mode `FD-GNN`）从 2026-10-14 的概念探索阶段（`concept`）收敛为可实现的候选技术规范（`method_state: specified`），并与真实数据可行性及 `W1`–`W6` 验证计划 `EXP-0004` 对齐。读者必须严格区分以下状态边界：
+2026-12-17 候选方法 `METHOD-0003`（Mask-conditioned Effective Mode `FD-GNN`）已在批准冻结后的 `EXP-0004` 中完成全部 Gate 0 物理单测与 10 组单种子（`seed=42`）真实数据 Pilot 实验（`method_state: tested`）。读者必须严格区分以下状态边界：
 
-- **非选定、未实测候选方法：** `METHOD-0003` 当前仍为 `lifecycle_status: draft`、`authority_class: working`、`authority_scope: candidate-method-only`（`decision_ids: []`），**不是**已选定（`selected`）或已实测（`tested`）的项目方法。依据 `ADR-0003`，候选方法规范化与预注册验证不构成战略选择；独立候选 `METHOD-0001` 与 `METHOD-0002`（direct-pairwise FD-NIG）保持不变。
-- **实验计划待审批：** `EXP-0004` 当前处于 `experiment_state: draft`（`awaiting-project-lead-approval`）。Phase B 仅限模块实现与 Gate 0 物理/对称性单元测试；**Phase C 真实数据正式训练在项目负责人显式审批并冻结计划前未获授权**。
+- **已实测但非选定候选方法：** `METHOD-0003` 当前状态已由 `specified` 推进至 `tested`，但仍保持 `lifecycle_status: draft`、`authority_class: working`、`authority_scope: candidate-method-only`（`decision_ids: []`），**不是**已选定（`selected`）的项目方法。依据 `ADR-0003`，单种子可行性实验不构成战略选型；独立候选 `METHOD-0001` 与 `METHOD-0002`（direct-pairwise FD-NIG）保持不变。
+- **实验边界与未核验范围：** `EXP-0004` 当前处于 `experiment_state: completed`（尚未完成多种子独立复现核验，非 `verified`），仅覆盖 $128 \times 128$ 分辨率、`DATA-0001`（`MetalSet`）单一隐含固定光学条件（缺失 $\alpha$）下的 `1,000 / 200 / 200` 唯一家族划分。`EV-0007` 仍为 `unverified`；`SRC-0016`–`SRC-0018` 仍为未完成 Human Audit 的背景资料。
 - **理论与文献边界：** `NA-0011` 与 `NA-0012` 关于 `W1`–`W6` 诊断、`Alt 1`–`Alt 4` 架构分析及 Encoder $\beta$ 的推导均属 `content_origin: ai-assisted` 理论分析，尚待 `EXP-0004` 实证检验。三篇基础图网络文献 `SRC-0016`–`SRC-0018`（及对应 `BG-0003`–`BG-0005`）仍为未完成全文 Human Audit 的背景资料，无本地 PDF 且未提升为 Verified Evidence。
 - **数据与物理范围边界：** `EV-0007` 仍为 `unverified`。外部候选数据集 `DATA-0001`（`MetalSet`）虽已完成面向 `EXP-0004` 的零泄漏家族划分清单冻结（`split_state: exp0004-manifests-frozen`），但仍保持 `data_state: registered`、`review_status: unreviewed`——**不含显式光学与工艺参数 $\alpha$**，本地 PNG 的物理单位、剂量阈值及确切仿真器来源均未核验。因此 `METHOD-0003` 本阶段仅在单一隐含固定光学条件下检验单次前向代理可行性，严格位于 [[Forward Computational Lithography Simulation]] 边界之内，明确排除 `ILT`、mask optimization、mask generation 与 gradient trust certification。
 - **与 Core 物理整合范式的关系：** 与 Core 中先做高维神经预测再行 [[Output-level Physical Correction]]、[[Physics-defined Solution Space Projection]] 与 [[Projection-based Knowledge Distillation]] 的候选路径不同，`METHOD-0003` 将部分相干双线性光学结构直接内嵌于可微前向渲染器（`physics_constraint_ids: []`）。两种 [[Physics Knowledge Integration]] 路线在保护 [[Neural Representation Learning]] 能力与有限数据泛化上的优劣仍是开放问题。
@@ -224,6 +226,21 @@ $$
 3. **Gate 2（Phase C — 条件 `W5` `resist` 非线性探针，需计划审批）：** 在 `resist` 通道上对比 `B0`、`C2-G2` 与 `DirectCNN` 的纯 `SOCS-FFT` 及 2-标量平移等变 sigmoid 校准两种配置。
 4. **三层算力升级策略：** Tier 1 本地 RTX 4060（$8\,\mathrm{GB}$ VRAM，目标峰值 $\le 6.5\,\mathrm{GB}$，单模型上限 $45\,\mathrm{min}$ / $50$ epochs）$\to$ Tier 2 Google Colab GPU（全量 Gate 1/2 扫参及 $256 \times 256$ Pilot）$\to$ Tier 3 导师 Linux GPU 服务器（多种子复现与全量划分）。若 `C2-G2` 在 `litho` 与 `resist` 均无法以预设幅度战胜 `B0`，将如实记录阴性结果并回退至 `B0`、`DirectCNN`、其他候选方法或规划获取 `M3D`/可变 $\alpha$ 数据，绝不事后调参改写阈值。
 
+### 7.3 `EXP-0004` 实证结果摘要（2026-12-17，Tier 2 Colab Pro `NVIDIA L4`，`seed=42`）
+
+**客观观测（摘自 `06_Experiments/EXP-0004/Result.md`，严格区分于解释）：**
+
+- **Gate 0（物理/对称性与管线校验）：** $13/13$ 单元测试在本机与 Colab L4 CUDA 上全量通过（退出码 $0$）。
+- **Gate 1（`litho` 空间像代理，$128 \times 128$，$200$ 组未见规范家族）：**
+  - 主候选 **`c2_g2`**（$347.5\mathrm{K}$ 参数）：测试 `NMSE` $= 0.0129\% \pm 0.0034\%$、`SSIM` $= 0.99890$、`Contour IoU` $= 99.17\%$、频谱误差 $0.01128$、推理延迟 $3.77\,\mathrm{ms/img}$、训练峰值显存 $2{,}083\,\mathrm{MiB}$。相对静态基线 **`b0`**（$0.0154\%$）降低 **$-16.17\%$**（跨过预注册 $\ge 10\%$ 阈值）；相对无全局旁路的 **`c2_l0`**（$0.0168\%$）降低 **$-23.03\%$**（方差降低 $-40.0\%$，实证 `G2` 价值）；相对同参数量纯空间基线 **`direct_cnn`**（$362.3\mathrm{K}$ 参数，$0.2321\%$ `NMSE`、$94.88\%$ IoU）**`NMSE` 低 $18.0\times$、`MSE` 低 $19.0\times$**。
+  - 对称性与物理约束实测：`c2_g2` 保持 $1.41 \times 10^{-7}$ 平移等变误差（`(5,-7)` 平移测试集 $0.000\%$ 退化）、$1.22 \times 10^{-7}$ 全局相位误差与 $0.00\%$ 负光强；同一批学得模态输入 `SparsePairRenderer` 产生 **$31.12\%$ 非法负光强**（`W3` 实证）。对称性破缺基线 **`b2`** 未平移 `NMSE` 略低（$0.0103\%$），但平移后恶化 $+15.6\%$（$0.0119\%$，`ShiftErr` $= 5.99 \times 10^{-3}$，`PhaseErr` $= 10.24\%$）。
+- **Gate 2（条件 `W5` `resist` 非线性探针，$128 \times 128$，$200$ 组未见家族）：**
+  - 纯 `SOCS-FFT` 下，静态 **`b0`** 退化至 $25.22\%$ `NMSE` / $0.4279$ `SSIM` / $72.80\%$ IoU，而 **`c2_g2`** 将 `NMSE` 压低 **$-74.01\%$** 至 **$6.56\%$**、`SSIM` 提升至 **$0.7992$**、`Contour IoU` 提升至 **$86.32\%$**，同时维持 $2.26 \times 10^{-7}$ 平移等变与 $0.00\%$ 负光强（对比稀疏渲染器 $36.98\%$ 负像素 / $73.89\%$ `NMSE` 失真）。
+  - 加入 2-标量 `ResistSigmoidHead` 后，`c2_g2` 轮廓精度进一步升至 **$90.59\%$ IoU**（`Sobel L1` $0.0303$，较 `b0_sigmoid` 降 $-42.63\%$ `NMSE`），但 2-标量偏置在 $50$ 轮 `lr=1e-3` 下收敛过慢，留下 $0.0547$ 暗背景底噪，推高了全局 `NMSE`（$22.13\%$）。
+  - 纯空间基线 **`direct_cnn`** 在 `resist` 像素精度上明显领先（$0.4636\%$ `NMSE`、$0.9915$ `SSIM`、$94.88\%$ IoU），代价是 $3.95\%$ 平移误差（平移后 `NMSE` 退化 $+9.1\%$）与 $100\%$ 极性翻转误差。
+
+**解释与阶段分化结论（非事实本身，待多种子核验）：** `EXP-0004` 清晰揭示了前向光刻代理的**物理阶段分化**：在双线性部分相干主导的**空间像（`litho`）阶段**，`Alt 1 + G2 + Alt 4 SOCS-FFT` 兼具绝对精度优势（较 `DirectCNN` 低 $18\times$ 误差）与机器精度对称/非负保证；而在强阈值非线性的**光刻胶（`resist`）阶段**，尽管掩膜条件化较静态 `B0` 带来 $-74\%$ 降幅，受限于 $2 K_{\mathrm{cut}}$ 二次带限以及缓慢收敛的 2-标量 sigmoid 偏置，纯二次 `SOCS-FFT` 尚不足以单靠自身追平空间 CNN 的阶跃锐边。这为后续在 `FD-GNN` 空间像输出后接入严格平移等变的非线性光刻胶读出层、或转向厚掩膜 `M3D` / 可变 $\alpha$ 光学数据提供了明确实验依据。
+
 ---
 
 ## 8. 相关文献与 Wiki 概念导航
@@ -242,8 +259,8 @@ $$
 
 本笔记由以下规范记录派生，所有权威状态与实验授权以规范层为准（不通过 Wiki 链接或突出度提升任何科学断言的权威）：
 
-- 方法设计规范：`05_Method_Design/METHOD-0003_Mask_Conditioned_Effective_Mode_FD_GNN.md`（`METHOD-0003`，`method_state: specified`，`draft` / `candidate-method-only`）
-- 预注册实验计划：`06_Experiments/EXP-0004/Plan.md`（`EXP-0004`，`experiment_state: draft`，`approval_status: awaiting-project-lead-approval`）
+- 方法设计规范：`05_Method_Design/METHOD-0003_Mask_Conditioned_Effective_Mode_FD_GNN.md`（`METHOD-0003`，`method_state: tested`，`draft` / `candidate-method-only`）
+- 实验计划、日志与结果：`06_Experiments/EXP-0004/Plan.md`（frozen `2026-12-16`）、`06_Experiments/EXP-0004/Run_Log.md`（`RUN-EXP-0004-000`–`010`）、`06_Experiments/EXP-0004/Result.md`（`EXP-0004`，`experiment_state: completed`）
 - 数据集与家族审计：`02_Evidence/DATA-0001_MetalSet_PixelILT_Litho.md`（`DATA-0001`，`data_state: registered`，`split_state: exp0004-manifests-frozen`，`EV-0007` `unverified`）与 `06_Experiments/EXP-0004/manifests/manifest_audit.json`
 - 项目状态与历史构想记录：`08_Project_Status/Current_State.md`、`08_Project_Status/FD_GNN_Effective_Mode_Progress_Review_2026-10-14.md`、`08_Project_Status/FD_GNN_Global_Context_Candidates_2026-10-14.md`
 - 归档中文架构图（只读 PDF）：`docs/architecture_diagrams/fig1_end_to_end_pipeline_zh.pdf`、`docs/architecture_diagrams/fig2_dual_stream_mpnn_core_zh.pdf`、`docs/architecture_diagrams/fig3_gnn_topology_25nodes_zh.pdf`

@@ -8,7 +8,7 @@ authority_scope: experiment-index-only
 created_by: ai
 content_origin: ai-assisted
 created_at: 2026-08-26
-updated_at: 2026-12-16
+updated_at: 2026-12-17
 review_status: unreviewed
 core_alignment: pass
 exclude_from_synthesis: false
@@ -21,4 +21,4 @@ exclude_from_synthesis: false
 | EXP-0001 | [Data-only baseline versus SSIM-loss ablation](EXP-0001/Plan.md) | draft (blocked) | — | — | Not assumed applicable | — | No | Not created | project-lead | 2026-08-27 |
 | EXP-0002 | [Architecture 3 kernel-prediction optical-renderer feasibility prototype](EXP-0002/Plan.md) | draft (blocked) | HYP-0001, HYP-0002 | METHOD-0001 | — | DATA-0001 | No | Not created | project-lead | 2026-09-21 |
 | EXP-0003 | [FD-NIG synthetic frequency-difference aggregation feasibility](EXP-0003/Plan.md) | draft (blocked) | — (method-local linkage approved 2026-10-11; no HYP-0004) | METHOD-0002 | — | — (synthetic only) | No | Not created | project-lead | 2026-10-11 |
-| EXP-0004 | [METHOD-0003 FD-GNN (Alt 1 + Alt 4 SOCS-FFT + G2) real-data feasibility and W1–W6 validation](EXP-0004/Plan.md) | preregistered | — (method-local real-data feasibility & W1–W6 validation approved 2026-12-16; no HYP-0004) | METHOD-0003 | — | DATA-0001 | Yes (2026-12-16) | Not created | project-lead | 2026-12-16 |
+| EXP-0004 | [METHOD-0003 FD-GNN (Alt 1 + Alt 4 SOCS-FFT + G2) real-data feasibility and W1–W6 validation](EXP-0004/Plan.md) | completed | — (method-local real-data feasibility & W1–W6 validation approved 2026-12-16; no HYP-0004) | METHOD-0003 | — | DATA-0001 | Yes (2026-12-16) | [Result](EXP-0004/Result.md) | project-lead | 2026-12-17 |

@@ -9,14 +9,14 @@ authority_scope: candidate-method-only
 created_by: ai
 content_origin: ai-assisted
 created_at: 2026-10-14
-updated_at: 2026-12-15
+updated_at: 2026-12-17
 owner: project-lead
 review_status: pending-user-review
 reviewed_by:
 approved_by:
-approval_ref: "2026-12-15 advisor feasibility review and project-lead authorization to specify candidate METHOD-0003 and draft EXP-0004; not Method selection or ADR acceptance"
+approval_ref: "2026-12-15 advisor feasibility review and 2026-12-16 project-lead approval of EXP-0004/Plan.md; EXP-0004 Gate 0/1/2 pilot completed 2026-12-17; candidate-only, not Method selection or ADR acceptance"
 core_alignment: pass
-method_state: specified
+method_state: tested
 source_ids: [SRC-0016, SRC-0017, SRC-0018]
 data_ids: [DATA-0001]
 evidence_ids: []
@@ -33,7 +33,7 @@ exclude_from_synthesis: false
 
 ## 1. Status, Governance, and Core Alignment
 
-- **Current state:** `method_state: specified`, `lifecycle_status: draft`, `authority_class: working`, `authority_scope: candidate-method-only`, `decision_ids: []`, `experiment_ids: [EXP-0004]`. This record upgrades `METHOD-0003` from conceptual framing (`concept`) to an implementable candidate specification for preregistered feasibility and `W1`–`W6` validation under `EXP-0004`.
+- **Current state:** `method_state: tested`, `lifecycle_status: draft`, `authority_class: working`, `authority_scope: candidate-method-only`, `decision_ids: []`, `experiment_ids: [EXP-0004]`. `EXP-0004` completed single-seed (`seed=42`) Gate 0, Gate 1 ($128 \times 128$ `litho`), and Gate 2 ($128 \times 128$ `resist` `W5` probe) on Tier 2 Google Colab Pro `NVIDIA L4` (`06_Experiments/EXP-0004/Result.md`, `Run_Log.md`). `METHOD-0003` remains a tested draft candidate only and is NOT selected.
 - **No Method selection and no ADR:** Under `ADR-0003` and `AGENTS.md` §10/§12, specifying a candidate Method and evaluating it inside a preregistered experiment (`EXP-0004`) does **not** select `METHOD-0003` as the project's canonical Method or establish a persistent strategic default. Any future promotion to `selected` requires verified empirical evidence, a separate `ADR-####`, and explicit project-lead approval.
 - **Independent candidates preserved:** `METHOD-0001` (Architecture 3 kernel-prediction optical renderer) and `METHOD-0002` (direct-pairwise Frequency Difference Neural Interaction Graph, FD-NIG) remain unchanged and independent candidates.
 - **Epistemic boundaries:**
