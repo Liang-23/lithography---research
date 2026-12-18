@@ -465,20 +465,49 @@ class _ResConvBlock(nn.Module):
         return F.silu(x + self.block(x))
 
 
+DIRECT_CNN_ACTIVATIONS = ("softplus", "sigmoid")
+
+
+def resolve_model_config(
+    model_name: str, config: Dict[str, Any], *,
+    resist_sigmoid_head: Optional[bool] = None, direct_cnn_activation: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve CLI overrides and migrate the legacy shared YAML/checkpoint flag."""
+    cfg = dict(config)
+    if model_name == "direct_cnn":
+        if resist_sigmoid_head is not None:
+            raise ValueError("SOCS head flags do not apply to direct_cnn. Use --direct-cnn-activation.")
+        activation = direct_cnn_activation if direct_cnn_activation is not None else cfg.get("direct_cnn_activation")
+        if activation is None:
+            activation = "sigmoid" if cfg.get("resist_sigmoid_head", False) else "softplus"
+        if activation not in DIRECT_CNN_ACTIVATIONS:
+            raise ValueError(f"Invalid direct_cnn_activation: {activation!r}")
+        cfg.update(direct_cnn_activation=activation, resist_sigmoid_head=False)
+    else:
+        if direct_cnn_activation is not None:
+            raise ValueError("--direct-cnn-activation requires --model direct_cnn")
+        cfg.pop("direct_cnn_activation", None)
+        if resist_sigmoid_head is not None:
+            cfg["resist_sigmoid_head"] = resist_sigmoid_head
+    return cfg
+
+
 class DirectCNNBaseline(nn.Module):
     """Compact 4-block residual spatial CNN / UNet-lite with ~matched parameter budget."""
 
     def __init__(
         self,
         base_channels: int = 40,
-        resist_sigmoid_head: bool = False,
+        direct_cnn_activation: str = "softplus",
     ) -> None:
         super().__init__()
         c1 = base_channels
         c2 = base_channels * 2
         g1 = min(8, c1)
         g2 = min(8, c2)
-        self.resist_sigmoid_head = bool(resist_sigmoid_head)
+        if direct_cnn_activation not in DIRECT_CNN_ACTIVATIONS:
+            raise ValueError(f"Invalid direct_cnn_activation: {direct_cnn_activation!r}")
+        self.direct_cnn_activation = direct_cnn_activation
 
         # Encoder (2 residual blocks at full & half resolution)
         self.stem = nn.Sequential(
@@ -511,7 +540,7 @@ class DirectCNNBaseline(nn.Module):
         f2_up = F.interpolate(f2, size=f1.shape[-2:], mode="bilinear", align_corners=False)
         d1 = self.dec1(self.up_proj(torch.cat([f2_up, f1], dim=1)))
         raw = self.out_conv(d1).squeeze(1)  # (B, H, W)
-        if self.resist_sigmoid_head:
+        if self.direct_cnn_activation == "sigmoid":
             return torch.sigmoid(raw)
         return F.softplus(raw)
 
@@ -531,7 +560,7 @@ def build_model(
     Supported keys: b0, b2, c2_l0, c2_g1, c2_g2, direct_cnn.
     """
     m = model_name.lower().strip()
-    mcfg = (cfg or {}).get("model", cfg or {})
+    mcfg = resolve_model_config(m, (cfg or {}).get("model", cfg or {}))
 
     rank = int(mcfg.get("rank", 12))
     num_layers = int(mcfg.get("num_layers", 2))
@@ -583,7 +612,7 @@ def build_model(
     if m == "direct_cnn":
         return DirectCNNBaseline(
             base_channels=cnn_channels,
-            resist_sigmoid_head=resist_sigmoid_head,
+            direct_cnn_activation=mcfg["direct_cnn_activation"],
         )
     raise ValueError(
         f"Unknown model_name {model_name!r}; expected one of "

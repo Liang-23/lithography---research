@@ -27,10 +27,28 @@ def _ensure_bhw(x: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"Expected tensor of shape (H,W), (B,H,W), or (B,1,H,W), got {tuple(x.shape)}")
 
 
+def require_same_shape(actual: torch.Tensor, expected: torch.Tensor, label: str) -> None:
+    if actual.shape != expected.shape:
+        raise ValueError(f"{label} shape mismatch: {tuple(actual.shape)} vs {tuple(expected.shape)}")
+
+
+def validate_batch(masks: torch.Tensor, targets: torch.Tensor, stems: Sequence[str]) -> None:
+    """Loader batches have exactly one BHW mask and target per stem."""
+    if masks.ndim != 3 or not all(masks.shape):
+        raise ValueError(f"Expected nonempty (B,H,W) masks, got {tuple(masks.shape)}")
+    require_same_shape(targets, masks, "target/mask")
+    if not isinstance(stems, (list, tuple)) or len(stems) != len(masks):
+        raise ValueError(f"Expected one stem per mask for batch of size {len(masks)}")
+
+
+def _image_pair(pred: torch.Tensor, target: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    require_same_shape(pred, target, "prediction/target")
+    return _ensure_bhw(pred), _ensure_bhw(target)
+
+
 def mse(pred: torch.Tensor, target: torch.Tensor, *, per_sample: bool = False) -> torch.Tensor:
     """Mean squared error over the spatial grid, averaged over the batch by default."""
-    p = _ensure_bhw(pred).float()
-    t = _ensure_bhw(target).float()
+    p, t = (x.float() for x in _image_pair(pred, target))
     if per_sample:
         return (p - t).square().mean(dim=(-2, -1))
     return F.mse_loss(p, t)
@@ -40,22 +58,19 @@ def nmse(
     pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-12, *, per_sample: bool = False
 ) -> torch.Tensor:
     """Per-sample normalized MSE averaged across batch."""
-    p = _ensure_bhw(pred).float()
-    t = _ensure_bhw(target).float()
+    p, t = (x.float() for x in _image_pair(pred, target))
     num = (p - t).square().sum(dim=(-2, -1))
     den = t.square().sum(dim=(-2, -1)) + eps
     values = num / den
     return values if per_sample else values.mean()
 
 
-def _gaussian_kernel_2d(
+def _gaussian_kernel_1d(
     window_size: int, sigma: float, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
     coords = torch.arange(window_size, dtype=dtype, device=device) - (window_size - 1) / 2.0
     g1d = torch.exp(-(coords.square()) / (2.0 * sigma * sigma))
-    g1d = g1d / g1d.sum()
-    g2d = torch.outer(g1d, g1d)
-    return g2d.view(1, 1, window_size, window_size)
+    return (g1d / g1d.sum()).view(1, 1, 1, window_size)
 
 
 def ssim(
@@ -70,32 +85,41 @@ def ssim(
     per_sample: bool = False,
 ) -> torch.Tensor:
     """Pure-PyTorch 2D Gaussian SSIM (Wang et al. 2004), zero external dependencies."""
-    p = _ensure_bhw(pred).float().unsqueeze(1)  # (B, 1, H, W)
-    t = _ensure_bhw(target).float().unsqueeze(1)
+    # Accumulate moments in FP64: E[x²] - E[x]² loses the local contrast
+    # of nearly uniform FP32 patches. Separable filtering retains zero padding.
+    p, t = (x.double().unsqueeze(1) for x in _image_pair(pred, target))
     h, w = p.shape[-2], p.shape[-1]
     ws = min(int(window_size), h, w)
     if ws % 2 == 0:
         ws = max(ws - 1, 1)
 
-    kernel = _gaussian_kernel_2d(ws, sigma, p.dtype, p.device)
+    kernel = _gaussian_kernel_1d(ws, sigma, p.dtype, p.device)
     pad = ws // 2
 
-    mu_p = F.conv2d(p, kernel, padding=pad)
-    mu_t = F.conv2d(t, kernel, padding=pad)
+    def blur(x: torch.Tensor) -> torch.Tensor:
+        rows = F.conv2d(x, kernel, padding=(0, pad))
+        return F.conv2d(rows, kernel.transpose(2, 3), padding=(pad, 0))
+
+    mu_p = blur(p)
+    mu_t = blur(t)
     mu_p_sq = mu_p.square()
     mu_t_sq = mu_t.square()
     mu_pt = mu_p * mu_t
 
-    sigma_p_sq = (F.conv2d(p * p, kernel, padding=pad) - mu_p_sq).clamp_min(0.0)
-    sigma_t_sq = (F.conv2d(t * t, kernel, padding=pad) - mu_t_sq).clamp_min(0.0)
-    sigma_pt = F.conv2d(p * t, kernel, padding=pad) - mu_pt
+    sigma_p_sq = (blur(p.square()) - mu_p_sq).clamp_min(0.0)
+    sigma_t_sq = (blur(t.square()) - mu_t_sq).clamp_min(0.0)
+    # Enforce Cauchy-Schwarz even at zero variance. The roundoff guard
+    # must not backpropagate through sqrt(0) when SSIM is used as a loss.
+    bound = (sigma_p_sq * sigma_t_sq).detach().sqrt()
+    sigma_pt = (blur(p * t) - mu_pt).clamp(-bound, bound)
 
     c1 = (k1 * data_range) ** 2
     c2 = (k2 * data_range) ** 2
     num = (2.0 * mu_pt + c1) * (2.0 * sigma_pt + c2)
     den = (mu_p_sq + mu_t_sq + c1) * (sigma_p_sq + sigma_t_sq + c2)
-    ssim_map = num / den.clamp_min(1e-12)
-    return ssim_map.mean(dim=(1, 2, 3)) if per_sample else ssim_map.mean()
+    ssim_map = (num / den.clamp_min(1e-12)).clamp(-1.0, 1.0)
+    values = ssim_map.mean(dim=(1, 2, 3))
+    return (values if per_sample else values.mean()).float()
 
 
 def edge_contour_error(
@@ -105,8 +129,7 @@ def edge_contour_error(
     eps: float = 1e-8,
 ) -> Dict[str, float]:
     """Compute Sobel edge-gradient L1 error plus mid-threshold contour MAE & IoU."""
-    p = _ensure_bhw(pred).float().unsqueeze(1)  # (B, 1, H, W)
-    t = _ensure_bhw(target).float().unsqueeze(1)
+    p, t = (x.float().unsqueeze(1) for x in _image_pair(pred, target))
     dev, dtype = p.device, p.dtype
 
     kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=dtype, device=dev)
@@ -152,8 +175,7 @@ def diff_freq_error(
     eps: float = 1e-12,
 ) -> Dict[str, Any]:
     """Compute difference-frequency spectral error E(q) between pred and target intensities."""
-    p = _ensure_bhw(pred).float()
-    t = _ensure_bhw(target).float()
+    p, t = (x.float() for x in _image_pair(pred, target))
     p_hat = spectrum_from_intensity(p)
     t_hat = spectrum_from_intensity(t)
     diff = p_hat - t_hat  # (B, H, W) complex
@@ -208,6 +230,7 @@ def _require_finite(x: torch.Tensor, label: str) -> None:
 
 def _max_relative_l2(actual: torch.Tensor, expected: torch.Tensor, eps: float, label: str) -> float:
     """Only return finite scalars to the across-transform max/mean reductions."""
+    require_same_shape(actual, expected, label)
     _require_finite(actual, label)
     _require_finite(expected, f"{label} reference")
     batch = expected.shape[0]
@@ -243,9 +266,13 @@ def shift_equivariance_error(
         _require_finite(m, "shift input")
         h, w = m.shape[-2], m.shape[-1]
         I_0 = model(m)
+        require_same_shape(I_0, m, "shift prediction/mask")
         I_0_hat = spectrum_from_intensity(I_0)
+        require_same_shape(I_0_hat, m, "shift spectrum/mask")
         has_modes = hasattr(model, "predict_modes")
         b_0 = model.predict_modes(m) if has_modes else None
+        if b_0 is not None and b_0.shape[0] != len(m):
+            raise ValueError("Shift modes batch size mismatch")
 
         qy = (torch.arange(h, device=m.device, dtype=torch.float64) - (h // 2)).view(1, h, 1)
         qx = (torch.arange(w, device=m.device, dtype=torch.float64) - (w // 2)).view(1, 1, w)
@@ -302,6 +329,7 @@ def global_phase_invariance_error(
         A_0 = mask_to_spectrum(m)
         _require_finite(A_0, "phase spectrum")
         I_0 = model(m)
+        require_same_shape(I_0, m, "phase prediction/mask")
 
         # Always test real polarity flip M -> -M (phi_0 = pi)
         I_neg = model(-m)
@@ -314,6 +342,8 @@ def global_phase_invariance_error(
 
         if hasattr(model, "forward_from_spectrum"):
             b_0 = model.predict_modes_from_spectrum(A_0) if hasattr(model, "predict_modes_from_spectrum") else None
+            if b_0 is not None and b_0.shape[0] != len(m):
+                raise ValueError("Phase modes batch size mismatch")
             for phi in phases:
                 if not math.isfinite(phi):
                     raise ValueError(f"Non-finite phase angle: {phi}")

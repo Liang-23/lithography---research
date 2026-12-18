@@ -194,6 +194,7 @@ def colab_case_identity(
     git_sha: str, plan_sha256: str, pilot: dict,
 ) -> ColabCase:
     """Derive expectations from current inputs, independently of any saved report."""
+    from .models import resolve_model_config
     from .train import configured_manifests, load_config
 
     cfg = load_config(config)
@@ -215,9 +216,17 @@ def colab_case_identity(
     if (set(manifests) != {"train", "val", "test"}
             or {f"pilot_{s}.csv": h for s, h in hashes["manifest_sha256"].items()} != pilot["manifest_sha256"]):
         raise ValueError("Colab pilot manifest_sha256 mismatch")
-    model_cfg = dict(cfg["model"])
-    if head_flag is not None:
-        model_cfg["resist_sigmoid_head"] = head_flag == "--resist-sigmoid-head"
+    activation = None
+    if model == "direct_cnn":
+        activation = {"pilot_128": "softplus", "w5_resist_direct": "sigmoid"}.get(variant)
+        if activation is None:
+            raise ValueError(f"Invalid direct_cnn variant: {variant}")
+    elif variant == "w5_resist_direct":
+        raise ValueError("w5_resist_direct requires direct_cnn")
+    model_cfg = resolve_model_config(
+        model, cfg["model"], direct_cnn_activation=activation,
+        resist_sigmoid_head=None if head_flag is None else head_flag == "--resist-sigmoid-head",
+    )
     effective = json.dumps({**cfg, "model": model_cfg}, sort_keys=True, separators=(",", ":"), allow_nan=False)
     context = {
         "experiment_id": "EXP-0004", "stage": stage, "variant": variant,
@@ -256,10 +265,13 @@ def validate_colab_report(path: Path, case: ColabCase) -> dict:
         "target_channel": case.config["data"]["target_channel"],
         "image_size": case.config["data"]["image_size"], "k_cut": case.config["graph"]["k_cut"],
         "resist_sigmoid_head": case.model_cfg["resist_sigmoid_head"],
+        "direct_cnn_activation": case.model_cfg.get("direct_cnn_activation"),
+        "evaluation_precision": "fp32",
     }
     _check_fields(result, {**common, "split": "test", "num_samples": case.test_samples,
                            "amp_enabled": False}, path.name)
     _check_fields(train_result, {**common, "smoke_test": False, "amp_enabled": True,
+                                 "train_amp": True, "selection_precision": "fp32",
                                  "num_parameters": result["num_parameters"]}, training.name)
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     _check_fields(saved, {"model_name": model, "config": case.config, "model_cfg": case.model_cfg,
@@ -277,6 +289,14 @@ def validate_colab_report(path: Path, case: ColabCase) -> dict:
     }
     if model != "direct_cnn":
         required_metrics["w3_sparse_diagnostic"] = ("sparse_neg_fraction",)
+    for section in ("graph_diagnostics", "shift_equivariance_diag", "global_phase_invariance_diag",
+                    "w3_sparse_diagnostic"):
+        if section == "w3_sparse_diagnostic" and model == "direct_cnn":
+            continue
+        diag = result.get(section, {})
+        _check_fields(diag, {"num_samples": case.test_samples}, section)
+        if not isinstance(diag.get("worst_stem"), str) or not diag["worst_stem"]:
+            raise ValueError(f"Missing {section}.worst_stem: {path}")
     if model in ("c2_g1", "c2_g2"):
         required_metrics["cross_mask_gm_shuffle_diag"] = ("mean_abs_diff",)
     for section, fields in required_metrics.items():

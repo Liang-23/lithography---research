@@ -815,10 +815,13 @@ def _colab_fixture():
         model_cfg = dict(cfg["model"])
         if args.resist_sigmoid_head is not None:
             model_cfg["resist_sigmoid_head"] = args.resist_sigmoid_head
+        if args.model == "direct_cnn":
+            model_cfg.update(direct_cnn_activation=args.direct_cnn_activation, resist_sigmoid_head=False)
         common = {
             **provenance, "model": args.model, "amp_enabled": args.amp,
             "target_channel": cfg["data"]["target_channel"], "image_size": cfg["data"]["image_size"],
             "k_cut": cfg["graph"]["k_cut"], "resist_sigmoid_head": model_cfg["resist_sigmoid_head"],
+            "direct_cnn_activation": args.direct_cnn_activation, "evaluation_precision": "fp32",
             "num_parameters": 123,
         }
         if module is train:
@@ -826,20 +829,23 @@ def _colab_fixture():
             train.save_checkpoint(ckpt, torch.nn.Linear(1, 1), model_name=args.model, config=cfg,
                                   model_cfg=model_cfg, provenance=provenance, epoch=1)
             metrics = {**common, "seed": cfg["train"]["seed"], "smoke_test": args.smoke_test,
+                       "train_amp": args.amp, "selection_precision": "fp32",
                        "checkpoint_sha256": metadata.sha256_file(ckpt), "best_epoch": 1}
             ckpt.with_name(f"{args.model}_train_metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
         else:
+            coverage = {"num_samples": _SYNTHETIC_SPLITS["test"], "worst_stem": "cell3"}
             report = {
                 **common, "split": args.split, "num_samples": _SYNTHETIC_SPLITS["test"],
                 "checkpoint_sha256": metadata.sha256_file(Path(args.checkpoint)),
                 "metrics": {"mse": 0.1, "nmse": 0.2, "nmse_std": 0.03, "nmse_median": 0.19,
                             "ssim": 0.9, "peak_vram_mb": 701, "latency_ms_per_img": 7.2},
                 "shifted_test_metrics": {"nmse": 0.21, "num_samples": _SYNTHETIC_SPLITS["test"]},
-                "shift_equivariance_diag": {"max_spatial_rel_l2": 1e-6},
-                "global_phase_invariance_diag": {"max_phase_rel_l2": 2e-6},
+                "graph_diagnostics": {**coverage, "C2_energy": 0.5},
+                "shift_equivariance_diag": {**coverage, "max_spatial_rel_l2": 1e-6},
+                "global_phase_invariance_diag": {**coverage, "max_phase_rel_l2": 2e-6},
             }
             if args.model != "direct_cnn":
-                report["w3_sparse_diagnostic"] = {"sparse_neg_fraction": 0.125}
+                report["w3_sparse_diagnostic"] = {**coverage, "sparse_neg_fraction": 0.125}
             if args.model in ("c2_g1", "c2_g2"):
                 report["cross_mask_gm_shuffle_diag"] = {"mean_abs_diff": 0.015}
             Path(args.out_json).write_text(json.dumps(report), encoding="utf-8")
@@ -914,6 +920,11 @@ def test_13_colab_gate_control_and_summary() -> None:
         for tr, ev in zip(commands[::2], commands[1::2]):
             assert tr.model == ev.model and tr.config == ev.config and tr.data_root == ev.data_root
             assert tr.resist_sigmoid_head == ev.resist_sigmoid_head and ev.split == "test"
+            assert tr.direct_cnn_activation == ev.direct_cnn_activation
+            if tr.model == "direct_cnn":
+                assert tr.direct_cnn_activation == ("sigmoid" if "w5" in tr.config else "softplus")
+            else:
+                assert tr.direct_cnn_activation is None
             assert ev.w3_sparse_diagnostic and Path(ev.checkpoint) == Path(tr.output_dir) / f"{tr.model}_best.pt"
             assert Path(ev.out_json) == Path(tr.output_dir) / f"{tr.model}_test_eval.json"
         exec(gate1, ns)
@@ -1184,6 +1195,254 @@ def test_18_nonfinite_symmetry_diagnostics() -> None:
         global_phase_invariance_error(model, masks, (0.5, math.nan, 1.5))
 
 
+def test_19_ssim_low_variance() -> None:
+    """All adjacent uint8 levels, including corner windows with zero padding."""
+    levels = torch.arange(256, dtype=torch.float32) / 255
+    x = levels[:-1, None, None].expand(-1, 32, 32)
+    y = levels[1:, None, None].expand_as(x)
+    match = ssim(x, x, per_sample=True)
+    off = ssim(x, y, per_sample=True)
+    assert (match == 1).all() and (off < match).all() and (off <= 1).all()
+
+    # Independent FP64 reference. Each window has mass w on the constant
+    # patch and 1-w on padding, so its centered variance is w(1-w)x².
+    d = torch.arange(-5, 6, dtype=torch.float64)
+    kernel = torch.exp(-(d[:, None].square() + d.square()) / (2 * 1.5 ** 2))
+    w = torch.nn.functional.conv2d(torch.ones(1, 1, 32, 32, dtype=torch.float64),
+                                   (kernel / kernel.sum())[None, None], padding=5)[0, 0]
+    x64, y64 = x.double(), y.double()
+    xy, norm = 2 * x64 * y64, x64.square() + y64.square()
+    luminance = (xy * w.square() + 0.01 ** 2) / (norm * w.square() + 0.01 ** 2)
+    variance = w * (1 - w)
+    contrast = (xy * variance + 0.03 ** 2) / (norm * variance + 0.03 ** 2)
+    reference = (luminance * contrast).mean((-2, -1))
+    error = (reference - off.double()).abs().max().item()
+    assert error < 4e-8, error
+    print(f"  SSIM: 255/255 strict, max off-by-one={off.max():.9f}, max FP64 error={error:.3e}")
+
+    # SSIM remains a usable loss at zero variance and on near-flat patches.
+    pred = torch.ones(2, 16, 16, requires_grad=True)
+    target = pred.detach().clone()
+    target[1, 8, 8] -= 1 / 255
+    scores = ssim(pred, target, per_sample=True)
+    assert scores[1] < scores[0] == 1
+    scores.sum().backward()
+    assert torch.isfinite(pred.grad).all() and pred.grad[1].abs().sum() > 0
+
+
+def test_20_no_sample_broadcast() -> None:
+    batch = torch.ones(2, 16, 16)
+    stems = ["a", "b"]
+    for metric in (mse, nmse, ssim, edge_contour_error, diff_freq_error, evaluate._per_sample):
+        for bad in (batch[:1], batch[:, :1], batch[:, :, :1], batch.unsqueeze(1)):
+            with TestCase().assertRaisesRegex(ValueError, "shape"):
+                metric(bad, batch)
+
+    class Single(torch.nn.Module):
+        def forward(self, masks):
+            return masks[:1]
+
+    for diagnostic in (shift_equivariance_error, global_phase_invariance_error):
+        with TestCase().assertRaisesRegex(ValueError, "shape"):
+            diagnostic(Single(), batch)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _, config = _synthetic_pilot(Path(tmp))
+        cli = ["--config", str(config), "--data-root", str(root), "--device", "cpu", "--model", "b0"]
+        tr = train.build_argparser().parse_args(cli + ["--smoke-test", "--output-dir", tmp])
+        ev = evaluate.build_argparser().parse_args(cli)
+        for item, message in [((batch, batch, stems), "shape"), ((batch, batch, stems[:1]), "stem"),
+                              ((batch, batch[:1], stems), "shape")]:
+            with TestCase().assertRaisesRegex(ValueError, message):
+                train.evaluate_epoch(Single(), [item], torch.device("cpu"))
+            with mock.patch.object(evaluate, "DataLoader", return_value=[item]), \
+                    mock.patch.object(evaluate, "build_model", return_value=Single()), \
+                    TestCase().assertRaisesRegex(ValueError, message):
+                evaluate.evaluate_from_args(ev)
+            with mock.patch.object(train, "DataLoader", return_value=[item]), \
+                    mock.patch.object(StaticSOCSBaseline, "forward", return_value=batch[:1]), \
+                    TestCase().assertRaisesRegex(ValueError, message):
+                train.train_from_args(tr)
+
+
+@torch.no_grad()
+def test_21_streamed_diagnostics() -> None:
+    """The only bad mask is sixth. Compare both permutations to independent full-set reductions."""
+    graph = PupilFrequencyGraph(grid_size=16, k_cut=3)
+
+    class Asymmetric(StaticSOCSBaseline):
+        def forward(self, masks):
+            bias = masks[:, 0, 0] - masks[:, 0, 1]
+            return super().forward(masks) + bias[:, None, None]
+
+    model = Asymmetric(graph, rank=1).eval()
+    model.b_real.fill_(1)
+    model.b_imag.zero_()
+    masks = torch.ones(6, 16, 16)
+    masks[-1].zero_()
+    masks[-1, 0, 0] = 1
+    dataset = [(m, m, f"mask{i}") for i, m in enumerate(masks)]
+    spectrum = mask_to_spectrum(masks)
+    c2 = graph.compute_c2_diagnostics(graph.extract_active_spectrum(spectrum), spectrum)
+    sparse = evaluate.run_w3_sparse_diagnostic(model, graph, masks)
+    assert sparse["sparse_neg_fraction"] > 0
+    sections = {
+        "shift_equivariance_diag": ("max_spatial_rel_l2", shift_equivariance_error(model, masks)),
+        "global_phase_invariance_diag": ("max_phase_rel_l2", global_phase_invariance_error(model, masks)),
+        "w3_sparse_diagnostic": ("sparse_neg_fraction", sparse),
+        "graph_diagnostics": ("C2_energy", c2),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _, config = _synthetic_pilot(Path(tmp))
+        reports = []
+        for samples, size in ((dataset, "5"), (dataset[::-1], "2")):
+            args = evaluate.build_argparser().parse_args([
+                "--config", str(config), "--data-root", str(root), "--device", "cpu", "--model", "b0",
+                "--batch-size", size, "--w3-sparse-diagnostic", "--out-json", str(Path(tmp) / "eval.json"),
+            ])
+            with mock.patch.object(evaluate, "MetalSetDataset", return_value=samples), \
+                    mock.patch.object(evaluate, "build_model", return_value=model):
+                report = evaluate.evaluate_from_args(args)
+            reports.append(report)
+            for section, (primary, reference) in sections.items():
+                diag = report[section]
+                assert diag["num_samples"] == 6 and diag["worst_stem"] == "mask5", diag
+                assert diag["worst_metric"] == primary
+                assert math.isclose(diag[primary], reference[primary], rel_tol=1e-5, abs_tol=1e-7)
+            for key, value in sparse.items():
+                assert math.isclose(report["w3_sparse_diagnostic"][key], value, rel_tol=1e-5, abs_tol=1e-7)
+        for section in sections:
+            assert reports[0][section]["worst_value"] == reports[1][section]["worst_value"]
+
+
+def test_22_sampler_and_best_checkpoint() -> None:
+    """All six initializations see the same orders. Force a best epoch before the last."""
+    graph = PupilFrequencyGraph(grid_size=16, k_cut=3)
+    samples = [(m, m, f"s{i}") for i, m in enumerate(_make_synthetic_masks(9, 16))]
+    orders = []
+    for model_name in ("b0", "b2", "c2_l0", "c2_g1", "c2_g2", "direct_cnn"):
+        train.seed_everything(42)
+        build_model(model_name, graph)
+        loader, val = train._data_loaders(samples, samples[:1], 4, 0, torch.device("cpu"), 42)
+        assert len({id(g) for g in (loader.sampler.generator, loader.generator, val.generator,
+                                    torch.default_generator)}) == 4
+        epochs = []
+        for _ in range(3):
+            epochs.append([tuple(stems) for _, _, stems in loader])
+            next(iter(val))
+        assert epochs[0] != epochs[1]
+        orders.append(epochs)
+    assert all(order == orders[0] for order in orders)
+
+    def order_hash(batches):
+        lines = "".join(json.dumps(stem) + "\n" for batch in batches for stem in batch)
+        return hashlib.sha256(lines.encode()).hexdigest()
+
+    observed = []
+
+    def snapshot(model, *args, **kwargs):
+        observed.append(model.b_real.detach().clone())
+        return {}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _, config = _synthetic_pilot(Path(tmp))
+        args = train.build_argparser().parse_args([
+            "--config", str(config), "--data-root", str(root), "--model", "b0", "--device", "cpu",
+            "--smoke-test", "--output-dir", tmp, "--lr", "0.01", "--batch-size", "4",
+        ])
+        scores = [dict(mse=1., nmse=v, ssim=0.) for v in (0.1, 0.2)]
+        with mock.patch.object(train, "MetalSetDataset", side_effect=[samples, samples[:1]]), \
+                mock.patch.object(train, "evaluate_epoch", side_effect=scores), \
+                mock.patch.object(train, "shift_equivariance_error", side_effect=snapshot), \
+                mock.patch.object(train, "global_phase_invariance_error", side_effect=snapshot):
+            report = train.train_from_args(args)
+        history = report["history"]
+        assert [r["epoch_order_sha256"] for r in history] == [order_hash(order) for order in orders[0][:2]]
+        assert [r["lr_used"] for r in history] == [0.01, 0.005]
+        assert all(row["lr"] == row["lr_used"] for row in history)
+        best = torch.load(Path(tmp) / "b0_best.pt", map_location="cpu", weights_only=True)
+        last = torch.load(Path(tmp) / "b0_last.pt", map_location="cpu", weights_only=True)
+        assert best["epoch"] == report["diagnostic_epoch"] == 1 and last["epoch"] == 2
+        assert report["diagnostic_checkpoint"] == "b0_best.pt"
+        assert report["last_checkpoint_sha256"] == metadata.sha256_file(Path(tmp) / "b0_last.pt")
+        selected = best["model_state_dict"]["b_real"]
+        assert not torch.equal(selected, last["model_state_dict"]["b_real"])
+        assert len(observed) == 2 and all(torch.equal(t, selected) for t in observed)
+
+
+@torch.no_grad()
+def test_23_direct_activation_compatibility() -> None:
+    """Frozen YAML, legacy checkpoints, explicit spatial activations and conflicting flags."""
+    graph = PupilFrequencyGraph(grid_size=16, k_cut=3)
+    for filename, expected in (("exp0004_pilot_128.yaml", "softplus"), ("exp0004_w5_resist_probe.yaml", "sigmoid")):
+        cfg = load_config(REPO_ROOT / "configs" / filename)
+        assert build_model("direct_cnn", graph, cfg).direct_cnn_activation == expected
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _, config = _synthetic_pilot(Path(tmp))
+        legacy = {"resist_sigmoid_head": True, "cnn_channels": 8}
+        direct = build_model("direct_cnn", graph, legacy).eval()
+        explicit = {**legacy, "direct_cnn_activation": "softplus"}
+        soft = build_model("direct_cnn", graph, explicit).eval()
+        soft.load_state_dict(direct.state_dict(), strict=True)
+        assert build_model("b0", graph, explicit).resist_head is not None
+        masks = _make_synthetic_masks(2, 16)
+        torch.testing.assert_close(1 - torch.exp(-soft(masks)), direct(masks))
+        checkpoint = Path(tmp) / "direct_cnn_best.pt"
+        cli = ["--config", str(config), "--data-root", str(root), "--device", "cpu",
+               "--checkpoint", str(checkpoint), "--out-json", str(Path(tmp) / "eval.json")]
+
+        def evaluate_flags(*flags):
+            return evaluate.evaluate_from_args(evaluate.build_argparser().parse_args(cli + list(flags)))
+
+        for saved, expected, wrong in [(legacy, "sigmoid", "softplus"),
+                                       ({**explicit, "resist_sigmoid_head": False}, "softplus", "sigmoid")]:
+            train.save_checkpoint(checkpoint, direct, model_name="direct_cnn", model_cfg=saved)
+            result = evaluate_flags()
+            assert result["direct_cnn_activation"] == expected and result["resist_sigmoid_head"] is False
+            with TestCase().assertRaisesRegex(ValueError, "conflicts"):
+                evaluate_flags("--direct-cnn-activation", wrong)
+            with TestCase().assertRaisesRegex(ValueError, "SOCS"):
+                evaluate_flags("--resist-sigmoid-head")
+        train.save_checkpoint(checkpoint, build_model("b0", graph, legacy), model_name="b0", model_cfg=legacy)
+        with TestCase().assertRaisesRegex(ValueError, "conflicts"):
+            evaluate_flags("--no-resist-sigmoid-head")
+        with TestCase().assertRaisesRegex(ValueError, "direct-cnn-activation"):
+            evaluate_flags("--direct-cnn-activation", "sigmoid")
+
+
+def test_24_selection_precision() -> None:
+    """Probe the model forward inside an ambient autocast context, before any output conversion."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _, config = _synthetic_pilot(Path(tmp))
+        args = train.build_argparser().parse_args([
+            "--config", str(config), "--data-root", str(root), "--device", "cpu", "--model", "direct_cnn",
+            "--direct-cnn-activation", "softplus", "--output-dir", tmp, "--smoke-test", "--epochs", "1", "--amp",
+        ])
+        original = train.evaluate_epoch
+        dtypes = []
+
+        def probe(model, loader, device, use_amp):
+            assert use_amp is False
+            handle = model.out_conv.register_forward_hook(lambda mod, inputs, out: dtypes.append(out.dtype))
+            try:
+                with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                    return original(model, loader, device, use_amp=use_amp)
+            finally:
+                handle.remove()
+
+        with mock.patch.object(train, "evaluate_epoch", side_effect=probe):
+            train.train_from_args(args)
+        assert dtypes == [torch.float32]
+        report = json.loads((Path(tmp) / "direct_cnn_train_metrics.json").read_text(encoding="utf-8"))
+        assert report["train_amp"] is False  # Actual CPU mode, despite --amp.
+        assert report["selection_precision"] == report["evaluation_precision"] == "fp32"
+        assert report["direct_cnn_activation"] == "softplus" and report["resist_sigmoid_head"] is False
+        saved = torch.load(Path(tmp) / "direct_cnn_best.pt", map_location="cpu", weights_only=True)
+        assert saved["model_cfg"]["direct_cnn_activation"] == "softplus"
+        assert saved["model_cfg"]["resist_sigmoid_head"] is False
+
+
 def _run_all() -> int:
     tests: List[Tuple[str, Callable[[], None]]] = [
         ("Test 1: Shift Equivariance (C2 0*Delta/1*Delta & B2 W1 Violation)", test_1_shift_equivariance_c2_and_b2_violation),
@@ -1204,6 +1463,12 @@ def _run_all() -> int:
         ("Test 16: Segment Max Zero Ties & Empty Graph", test_16_segment_max_gradients),
         ("Test 17: End-to-End Zero Message Bias Gradients", test_17_zero_message_bias_finite_differences),
         ("Test 18: Non-finite Shift, Phase & Mode Rejection", test_18_nonfinite_symmetry_diagnostics),
+        ("Test 19: FP64 Gaussian SSIM Reference & Low Variance", test_19_ssim_low_variance),
+        ("Test 20: Reject Prediction, Target, Mask & Stem Mismatch", test_20_no_sample_broadcast),
+        ("Test 21: Full-set Shift, Phase, W3 & C2 Diagnostics", test_21_streamed_diagnostics),
+        ("Test 22: Sampler Isolation, LR, Best & Last Weights", test_22_sampler_and_best_checkpoint),
+        ("Test 23: DirectCNN Activation & Checkpoint Compatibility", test_23_direct_activation_compatibility),
+        ("Test 24: FP32 Selection & Precision Metadata", test_24_selection_precision),
     ]
     passed = 0
     failed = 0

@@ -11,12 +11,13 @@ Features:
 - Zero hardcoded paths; PyYAML with clean built-in fallback if PyYAML is absent.
 - Automatic CUDA/CPU selection, fp32-safe complex ops under optional CUDA AMP.
 - Logs epoch MSE/NMSE/SSIM/Sobel-contour, peak VRAM, latency (ms/img), C2 graph
-  diagnostics, symmetry verification, and saves JSON metrics + best checkpoint.
+  diagnostics, symmetry verification, and saves JSON metrics + best/last checkpoints.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -27,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler
 
 from .dataset import MetalSetDataset
 from .fft_ops import mask_to_spectrum
@@ -39,10 +40,12 @@ from .metrics import (
     mse,
     nmse,
     physical_validity_diagnostics,
+    require_same_shape,
     shift_equivariance_error,
     ssim,
+    validate_batch,
 )
-from .models import build_model, count_parameters
+from .models import DIRECT_CNN_ACTIVATIONS, build_model, count_parameters, resolve_model_config
 from .run_metadata import run_metadata, sha256_file
 
 
@@ -247,12 +250,14 @@ def evaluate_epoch(
     n_samples = 0
 
     t0 = time.perf_counter()
-    for masks, targets, _ in loader:
+    for masks, targets, stems in loader:
+        validate_batch(masks, targets, stems)
         masks = masks.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
         bsz = masks.shape[0]
-        with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+        with torch.amp.autocast(device.type, enabled=use_amp and device.type == "cuda"):
             preds = model(masks)
+        require_same_shape(preds, masks, "validation prediction/mask")
         preds = preds.float()
         if not torch.isfinite(preds).all():
             raise FloatingPointError("Non-finite validation prediction")
@@ -275,7 +280,9 @@ def evaluate_epoch(
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    denom = max(n_samples, 1)
+    if not n_samples:
+        raise ValueError("Empty validation set")
+    denom = n_samples
     return {
         "mse": total_mse / denom,
         "nmse": total_nmse / denom,
@@ -291,16 +298,32 @@ def evaluate_epoch(
     }
 
 
+def _data_loaders(
+    train_ds: MetalSetDataset, val_ds: MetalSetDataset, batch_size: int,
+    num_workers: int, device: torch.device, seed: int,
+) -> Tuple[DataLoader, DataLoader]:
+    # Model initialization, worker seeding and sampler permutations consume
+    # independent streams. Continue each stream across epoch boundaries.
+    sampler = RandomSampler(train_ds, generator=torch.Generator().manual_seed(seed))
+    options = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=device.type == "cuda")
+    train_loader = DataLoader(
+        train_ds, sampler=sampler, generator=torch.Generator().manual_seed(seed + 1), **options,
+    )
+    val_loader = DataLoader(val_ds, generator=torch.Generator().manual_seed(seed + 2), **options)
+    return train_loader, val_loader
+
+
 def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path)
     data_cfg = cfg.get("data", {})
     graph_cfg = cfg.get("graph", {})
-    model_cfg = dict(cfg.get("model", {}))
+    model_cfg = resolve_model_config(
+        args.model, cfg.get("model", {}), resist_sigmoid_head=args.resist_sigmoid_head,
+        direct_cnn_activation=getattr(args, "direct_cnn_activation", None),
+    )
     train_cfg = cfg.get("train", {})
 
-    if args.resist_sigmoid_head is not None:
-        model_cfg["resist_sigmoid_head"] = bool(args.resist_sigmoid_head)
     if args.target_channel is not None:
         data_cfg["target_channel"] = args.target_channel
 
@@ -380,12 +403,7 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             max_samples=max_val or 2,
         )
 
-    train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=(device.type == "cuda")
-    )
-    val_loader = DataLoader(
-        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=(device.type == "cuda")
-    )
+    train_loader, val_loader = _data_loaders(train_ds, val_ds, batch_size, num_workers, device, seed)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
@@ -398,6 +416,7 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     best_ckpt = out_dir / f"{args.model}_best.pt"
+    last_ckpt = out_dir / f"{args.model}_last.pt"
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -411,13 +430,20 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         ep_loss = 0.0
         n_tr = 0
         ep_t0 = time.perf_counter()
-        for masks, targets, _ in train_loader:
+        lr_used = float(optimizer.param_groups[0]["lr"])
+        order = hashlib.sha256()
+        for masks, targets, stems in train_loader:
+            validate_batch(masks, targets, stems)
+            # One JSON string per line, independent of batch boundaries.
+            for stem in stems:
+                order.update((json.dumps(stem, ensure_ascii=False) + "\n").encode("utf-8"))
             masks = masks.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
                 preds = model(masks)
+            require_same_shape(preds, masks, "training prediction/mask")
             loss = mse(preds, targets)
             if ssim_weight > 0.0:
                 loss = loss + ssim_weight * (1.0 - ssim(preds, targets))
@@ -435,29 +461,26 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             n_tr += bsz
 
         scheduler.step()
-        val_metrics = evaluate_epoch(model, val_loader, device, use_amp=use_amp)
+        val_metrics = evaluate_epoch(model, val_loader, device, use_amp=False)
         ep_sec = time.perf_counter() - ep_t0
         row = {
             "epoch": epoch,
             "train_loss": ep_loss / max(n_tr, 1),
-            "lr": float(scheduler.get_last_lr()[0]),
+            "lr": lr_used,
+            "lr_used": lr_used,
+            "epoch_order_sha256": order.hexdigest(),
             "epoch_sec": ep_sec,
             **{f"val_{k}": v for k, v in val_metrics.items()},
         }
         history.append(row)
 
         best_val_mse = min(best_val_mse, val_metrics["mse"])
+        checkpoint_meta = dict(
+            model_name=args.model, config=cfg, model_cfg=model_cfg, epoch=epoch,
+            val_metrics=val_metrics, provenance=provenance,
+        )
         if stopping.update(epoch, val_metrics["nmse"]):
-            save_checkpoint(
-                best_ckpt,
-                model,
-                model_name=args.model,
-                config=cfg,
-                model_cfg=model_cfg,
-                epoch=epoch,
-                val_metrics=val_metrics,
-                provenance=provenance,
-            )
+            save_checkpoint(best_ckpt, model, **checkpoint_meta)
 
         print(
             f"[Epoch {epoch:03d}/{epochs:03d}] train_loss={row['train_loss']:.6f} "
@@ -468,8 +491,13 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             print(f"Early stop at epoch {epoch}, best validation NMSE at epoch {stopping.best_epoch}.")
             break
 
-    # Run symmetry diagnostics on one validation batch
-    sample_masks, _, _ = next(iter(val_loader))
+    # Preserve the final epoch before restoring the actual selected weights.
+    save_checkpoint(last_ckpt, model, **checkpoint_meta)
+    best = torch.load(best_ckpt, map_location="cpu", weights_only=True)
+    model.load_state_dict(best["model_state_dict"])
+    model.eval()
+    sample_masks, sample_targets, sample_stems = next(iter(val_loader))
+    validate_batch(sample_masks, sample_targets, sample_stems)
     sample_masks = sample_masks[: min(2, sample_masks.shape[0])].to(device)
     shift_diag = shift_equivariance_error(model, sample_masks, shifts=((3, -5), (-7, 4)))
     phase_diag = global_phase_invariance_error(model, sample_masks)
@@ -485,14 +513,21 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     summary = {
         **provenance,
         "checkpoint_sha256": sha256_file(best_ckpt),
+        "last_checkpoint_sha256": sha256_file(last_ckpt),
+        "diagnostic_checkpoint": best_ckpt.name,
+        "diagnostic_epoch": best["epoch"],
         "model": args.model,
         "target_channel": target_channel,
         "image_size": image_size,
         "k_cut": k_cut,
         "resist_sigmoid_head": bool(model_cfg.get("resist_sigmoid_head", False)),
+        "direct_cnn_activation": model_cfg.get("direct_cnn_activation"),
         "num_parameters": n_params,
         "device": str(device),
         "amp_enabled": use_amp,
+        "train_amp": use_amp,
+        "selection_precision": "fp32",
+        "evaluation_precision": "fp32",
         "seed": seed,
         "smoke_test": args.smoke_test,
         "epochs_completed": len(history),
@@ -540,6 +575,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--amp", action="store_true", help="Enable CUDA AMP (complex/FFT remain fp32-safe).")
     p.add_argument("--num-workers", type=int, default=None, help="Override DataLoader workers.")
     p.add_argument("--target-channel", type=str, default=None, choices=["litho", "resist", "printed"])
+    p.add_argument("--direct-cnn-activation", choices=DIRECT_CNN_ACTIVATIONS, help="Spatial DirectCNN output activation.")
     p.add_argument(
         "--resist-sigmoid-head",
         dest="resist_sigmoid_head",
