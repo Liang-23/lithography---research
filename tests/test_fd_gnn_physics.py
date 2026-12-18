@@ -33,7 +33,7 @@ for directory in (REPO_ROOT, SRC_DIR):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
-from fd_gnn import evaluate, run_metadata as metadata, train
+from fd_gnn import evaluate, layers, metrics, run_metadata as metadata, train
 from fd_gnn.dataset import MetalSetDataset
 from fd_gnn.fft_ops import (
     SOCSFFTRenderer,
@@ -147,75 +147,66 @@ def test_2_global_phase_and_polarity_invariance() -> None:
     assert b2_err["max_phase_rel_l2"] > 1e-2, f"Expected B2 global-phase violation > 1e-2, got {b2_err}"
 
 
+@torch.no_grad()
 def test_3_anti_holonomy_collapse_relative_phase_sensitivity() -> None:
-    """Test 3: Verify non-flat 4-point trispectrum tau_kl breaks Lemma 1 holonomy collapse.
-
-    (a) Odd-harmonic masks with A(even) = 0 identically (so 3-point bispectrum B_{k,l} == 0)
-        and identical |A(k)| everywhere, differing only in relative phase between k=1 and k=3.
-    (b) Hermitian phase-scrambled identical-|A(k)| spectra.
-    """
+    """Test 3: Separate trispectrum sensitivity from the renderer's phase response."""
     torch.manual_seed(19)
-    H = W = 32
-    graph = PupilFrequencyGraph(grid_size=32, k_cut=6)
+    size = 32
+    dc = size // 2
+    graph = PupilFrequencyGraph(grid_size=size, k_cut=6)
     model = FDGNNModel(
         graph, rank=6, num_layers=2, d_inv=32, d_eq=8, d_q=8, d_g=32, global_context="g2"
-    ).eval()
+    ).double().eval()
 
-    # (a) Odd-harmonic masks: ONLY kx in {-3, -1, +1, +3}, ALL even harmonics strictly 0!
-    x = torch.arange(W, dtype=torch.float32).view(1, W).expand(H, W)
-    m1 = torch.cos(2.0 * math.pi * 1.0 * x / W) + 0.6 * torch.cos(2.0 * math.pi * 3.0 * x / W)
-    m2 = torch.cos(2.0 * math.pi * 1.0 * x / W) + 0.6 * torch.cos(2.0 * math.pi * 3.0 * x / W + 1.15)
-    masks_odd = torch.stack([m1, m2], dim=0)  # (2, 32, 32)
+    # Specify the four coefficients directly: even harmonics (and thus every
+    # three-point product on this support) are exactly zero at the model input.
+    odd = torch.zeros(2, size, size, dtype=torch.complex128)
+    odd[:, dc, dc - 1] = odd[:, dc, dc + 1] = 0.5
+    odd[:, dc, dc + 3] = torch.tensor([0.3, 0.3j], dtype=odd.dtype)
+    odd[:, dc, dc - 3] = odd[:, dc, dc + 3].conj()
+    assert odd.count_nonzero() == 8 and odd[:, :, ::2].count_nonzero() == 0
 
-    A_odd = mask_to_spectrum(masks_odd)
-    # Verify |A1(k)| == |A2(k)| everywhere and A(even) == 0
-    amp_diff = float((A_odd[0].abs() - A_odd[1].abs()).abs().max().item())
-    assert amp_diff < 1e-6, f"Odd-harmonic masks must have identical |A(k)|, got max diff={amp_diff}"
-    even_slice = A_odd[:, ::2, ::2]  # includes ky=0, kx=even (since H//2=16 is even)
-    assert float(even_slice.abs().max().item()) < 1e-6, "Expected A(even) == 0 identically"
+    # On this even, centered grid -k is indexed by (-i) % size. Use opposite
+    # angles for each conjugate pair and zero rotation at DC/Nyquist fixed points.
+    base = mask_to_spectrum(_make_synthetic_masks(1, size, seed=303).double())[0]
+    neg = (-torch.arange(size)) % size
+    rng = torch.Generator().manual_seed(404)
+    angles = 2 * math.pi * torch.rand(size, size, generator=rng, dtype=torch.float64)
+    angles = angles - angles[neg[:, None], neg]
+    # Remove only roundoff asymmetry from the real mask FFT.
+    paired = (base + base[neg[:, None], neg].conj()) / 2
+    scrambled = paired * torch.polar(torch.ones_like(angles), angles)
+    random_pair = torch.stack((paired, scrambled))
+    torch.testing.assert_close(random_pair.abs(), base.abs().expand_as(random_pair), rtol=0, atol=1e-14)
 
-    with torch.no_grad():
-        I_odd, aux_odd = model(masks_odd, return_aux=True)
+    def relative_change(x: torch.Tensor) -> float:
+        return float((x[0] - x[1]).norm() / x[0].norm().clamp_min(1e-12))
 
-    tau0 = aux_odd["tau_per_layer"][0]  # (2, P, d_q)
-    tau_mag = float(tau0.abs().max().item())
-    tau_rel_diff = float(
-        (torch.linalg.vector_norm(tau0[0] - tau0[1]) / torch.linalg.vector_norm(tau0[0]).clamp_min(1e-12)).item()
-    )
-    b_odd = aux_odd["modes"]
-    b_rel_diff = float(
-        (torch.linalg.vector_norm(b_odd[0] - b_odd[1]) / torch.linalg.vector_norm(b_odd[0]).clamp_min(1e-12)).item()
-    )
-    I_rel_diff = float(
-        (torch.linalg.vector_norm(I_odd[0] - I_odd[1]) / torch.linalg.vector_norm(I_odd[0]).clamp_min(1e-12)).item()
-    )
-    assert tau_mag > 1e-4, f"Expected strictly nonzero tau_kl on odd-harmonic mask, got {tau_mag}"
-    assert tau_rel_diff > 1e-3, f"Expected tau_kl sensitive to odd-harmonic relative phase, got {tau_rel_diff}"
-    assert b_rel_diff > 1e-4, f"Expected modes b sensitive to odd-harmonic relative phase, got {b_rel_diff}"
-    assert I_rel_diff > 1e-4, f"Expected intensity I sensitive to odd-harmonic relative phase, got {I_rel_diff}"
+    fixtures = (("odd", odd), ("scrambled", random_pair))
+    for label, spectra in fixtures:
+        assert hermitian_residual(spectra) == 0, label
+        spatial = torch.fft.ifft2(torch.fft.ifftshift(spectra, dim=(-2, -1)), norm="forward")
+        assert spatial.imag.abs().max() < 1e-14, label
+        torch.testing.assert_close(spectra[0].abs(), spectra[1].abs(), rtol=0, atol=1e-14)
+        torch.testing.assert_close(mask_to_spectrum(spatial.real), spectra, rtol=0, atol=1e-14)
 
-    # (b) Random per-frequency phase-scrambled identical-|A| spectra
-    m_base = _make_synthetic_masks(batch_size=1, grid_size=32, seed=303)
-    A_base = mask_to_spectrum(m_base)  # (1, 32, 32)
-    g = torch.Generator().manual_seed(404)
-    rand_phase = torch.rand(1, H, W, generator=g) * (2.0 * math.pi)
-    A_scram = A_base * torch.complex(torch.cos(rand_phase), torch.sin(rand_phase))
-    assert float((A_base.abs() - A_scram.abs()).abs().max().item()) < 1e-6
+        intensity, aux = model.forward_from_spectrum(spectra, return_aux=True)
+        tau = aux["tau_per_layer"][0]
+        assert tau.abs().max() > 1e-4 and relative_change(tau) > 1e-3, label
+        assert relative_change(aux["modes"]) > 1e-4, label
+        assert relative_change(intensity) > 1e-4, label
+        assert (intensity[0] - intensity[1]).abs().max() > 1e-4, label
 
-    A_pair = torch.cat([A_base, A_scram], dim=0)
-    with torch.no_grad():
-        I_sc, aux_sc = model.forward_from_spectrum(A_pair, return_aux=True)
-    tau_sc = aux_sc["tau_per_layer"][0]
-    tau_sc_diff = float(
-        (torch.linalg.vector_norm(tau_sc[0] - tau_sc[1]) / torch.linalg.vector_norm(tau_sc[0]).clamp_min(1e-12)).item()
-    )
-    b_sc = aux_sc["modes"]
-    b_sc_diff = float(
-        (torch.linalg.vector_norm(b_sc[0] - b_sc[1]) / torch.linalg.vector_norm(b_sc[0]).clamp_min(1e-12)).item()
-    )
-    assert tau_sc_diff > 1e-3, f"Expected tau_kl sensitive to phase scrambling, got {tau_sc_diff}"
-    assert b_sc_diff > 1e-4, f"Expected modes b sensitive to phase scrambling, got {b_sc_diff}"
-    assert float((I_sc[0] - I_sc[1]).abs().max().item()) > 1e-4
+    # With omega=0 in BOTH rounds, the mode generator loses relative phase
+    # sensitivity. The same SOCS renderer still sees each input spectrum.
+    for layer in model.layers:
+        layer.mlp_omega[-1].weight.zero_()
+        layer.mlp_omega[-1].bias.zero_()
+    for label, spectra in fixtures:
+        intensity, aux = model.forward_from_spectrum(spectra, return_aux=True)
+        assert all(tau.count_nonzero() == 0 for tau in aux["tau_per_layer"]), label
+        assert relative_change(aux["modes"]) < 1e-12, label
+        assert relative_change(intensity) > 1e-4, label
 
 
 def test_4_alt4_socs_fft_validity_and_check_m5_counterexample() -> None:
@@ -274,6 +265,76 @@ def test_4_alt4_socs_fft_validity_and_check_m5_counterexample() -> None:
     assert m5["imag_leakage_sparse"] < 1e-6, f"Sparse Check M5 should remain real: {m5}"
 
 
+def _check_softmod_tie() -> None:
+    """Exercise the real soft-modulus path with exactly opposite transported messages."""
+    graph = PupilFrequencyGraph.from_custom(16, [(0, 0), (0, 1), (0, -1)], [(0, 1), (0, 2)])
+    layer = layers.Alt1DualStreamLayer(d_inv=4, d_eq=1, d_q=1, softmod_tau=0.5).double()
+    # psi = 1, gate = 1/2, W_C = [0, 0, 2]. Only the soft-modulus branch
+    # can affect the initially zero target, with unit gain.
+    with torch.no_grad():
+        for param in layer.parameters():
+            param.zero_()
+        layer.mlp_psi[-1].bias[0] = 1
+        layer.w_complex.lin_r.weight[0, 2] = 2
+
+    def response(x: torch.Tensor, reverse: bool = False) -> torch.Tensor:
+        order = [1, 0] if reverse else [0, 1]
+        # Cancel the p_unit denominator so v_01 = i(1+x), v_02 = -i.
+        z = 1j * (1 + layer.eps) * torch.stack((x.new_zeros(()), 1 + x, x.new_tensor(-1)))
+        p = torch.ones(1, 2, dtype=torch.complex128)
+        _, updated, _ = layer(
+            h_inv=torch.zeros(1, 3, 4, dtype=torch.float64), z_eq=z.view(1, 3, 1),
+            p_kl=p, p_abs=p.abs(), p_log=torch.log(p.abs() + layer.eps),
+            pair_k_idx=graph.pair_k_idx[order], pair_l_idx=graph.pair_l_idx[order],
+            pair_q_idx=graph.pair_q_idx[order], pair_q_norm=graph.pair_q_norm[order],
+            k_norm=graph.k_norm, node_deg=graph.node_deg, delta=graph.delta,
+            num_diff_nodes=graph.num_diff_nodes,
+        )
+        return updated[0, 0, 0].imag
+
+    def check_response() -> None:
+        x = torch.zeros((), dtype=torch.float64, requires_grad=True)
+        y = response(x)
+        reversed_y = response(x, reverse=True)
+        assert y == reversed_y, "edge order changed tie output"
+        assert y == 0, "opposite messages must cancel"
+        # y = (2+x) sigmoid(x/tau) - 1 locally, up to modulus smoothing.
+        derivative, = torch.autograd.grad(y, x)
+        reversed_derivative, = torch.autograd.grad(reversed_y, x)
+        torch.testing.assert_close(derivative, reversed_derivative, rtol=0, atol=1e-12)
+        expected = 0.5 + 0.5 / layer.softmod_tau
+        assert abs(derivative.item() - expected) < 1e-12, "incorrect soft-modulus derivative"
+        step = 1e-5
+        left, right = response(x - step), response(x + step)
+        # Check both sides: the centered difference alone can hide a cusp.
+        for slope in ((y - left) / step, (right - y) / step):
+            assert abs(slope.item() - expected) < step
+        assert abs(((right - left) / (2 * step) - derivative).item()) < 1e-9
+
+    with mock.patch.object(layers, "safe_complex_abs", wraps=layers.safe_complex_abs) as modulus:
+        check_response()
+        transported = modulus.call_args_list[0].args[0]
+        assert transported.shape == (1, 2, 1)
+        assert transported[0, 0, 0] == -transported[0, 1, 0] != 0
+
+    # Negative controls: a first-argmax tie changes with edge order, while
+    # muting the branch still cancels at x=0 but loses the derivative.
+    softmax = layers.segment_softmax
+
+    def hard_pool(logits, dst_idx, num_nodes):
+        if logits.ndim == 2:  # leave both attention branches unchanged
+            return softmax(logits, dst_idx, num_nodes)
+        return torch.zeros_like(logits).scatter_(1, logits.argmax(dim=1, keepdim=True), 1)
+
+    with mock.patch.object(layers, "segment_softmax", hard_pool):
+        with TestCase().assertRaisesRegex(AssertionError, "edge order"):
+            check_response()
+    with torch.no_grad():
+        layer.w_complex.lin_r.weight.zero_()
+    with TestCase().assertRaisesRegex(AssertionError, "derivative"):
+        check_response()
+
+
 def test_5_guarded_edge_cases_and_wirtinger_gradients() -> None:
     """Test 5: Isolated node (d_k=0), |A(k)|=0, |p_{k,l}|=0, tied-modulus soft-modulus
     smoothness, edge-order permutation invariance, and finite non-zero gradients for ALL
@@ -308,7 +369,8 @@ def test_5_guarded_edge_cases_and_wirtinger_gradients() -> None:
         assert p.grad is not None, f"Missing grad on edge-case test for {name}"
         assert torch.isfinite(p.grad).all(), f"Non-finite grad on edge-case test for {name}"
 
-    # (b) Conjugate-symmetric tied-modulus soft-modulus smoothness & edge-permutation invariance
+    # (b) Controlled layer-level tie, then end-to-end edge-order invariance.
+    _check_softmod_tie()
     coords_sym = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0)]
     pairs_ord1 = [(0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0), (0, 4), (4, 0)]
     pairs_ord2 = list(reversed(pairs_ord1))
@@ -322,17 +384,9 @@ def test_5_guarded_edge_cases_and_wirtinger_gradients() -> None:
     sd = {k: v for k, v in m_ord1.state_dict().items() if not k.startswith(("pair_",))}
     m_ord2.load_state_dict(sd, strict=False)
 
-    # Real symmetric mask => exact tied moduli |A(0,1)| == |A(0,-1)| and |A(1,0)| == |A(-1,0)|
-    yy, xx = torch.meshgrid(torch.arange(16, dtype=torch.float32), torch.arange(16, dtype=torch.float32), indexing="ij")
-    m_sym = (torch.cos(2 * math.pi * xx / 16.0) + torch.cos(2 * math.pi * yy / 16.0)).unsqueeze(0)
+    masks_ord = _make_synthetic_masks(2, 16, seed=41)
     with torch.no_grad():
-        y1 = m_ord1(m_sym)
-        y2 = m_ord2(m_sym)
-        # Smoothness under tiny 1e-5 perturbation breaking exact modulus tie
-        y_pert = m_ord1(m_sym + 1e-5 * torch.sin(2 * math.pi * xx / 16.0).unsqueeze(0))
-    assert float((y1 - y2).abs().max().item()) < 1e-5, "Violated edge-order permutation invariance under tied moduli"
-    pert_jump = float((y_pert - y1).abs().max().item())
-    assert pert_jump < 1e-3, f"Non-smooth jump under tied-modulus tie-breaking: {pert_jump}"
+        torch.testing.assert_close(m_ord1(masks_ord), m_ord2(masks_ord), rtol=0, atol=1e-5)
 
     # (c) Finite, strictly non-zero Wirtinger gradients for EVERY trainable parameter across ALL models
     g_full = PupilFrequencyGraph(grid_size=32, k_cut=5)
@@ -1016,6 +1070,120 @@ def test_15_colab_rejects_stale_artifacts() -> None:
         assert export.is_file()
 
 
+def test_16_segment_max_gradients() -> None:
+    """Compare each segment with amax, including zero ties and an isolated node."""
+    dst = torch.tensor([2, 0, 2, 0, 3])
+    # Node 2 has a unique zero maximum, node 0 has two, node 1 is isolated.
+    values = torch.tensor([[0, -2, 4], [0, -5, 2], [-1, -3, 4], [0, -1, 1], [0, 3, -6]])
+    for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        src = torch.stack((values, -values)).to(dtype).requires_grad_()
+        actual = layers.segment_max(src, dst, 4)
+        expected = torch.stack([
+            src[:, dst == k].amax(dim=1) if (dst == k).any() else src.new_zeros(2, 3)
+            for k in range(4)
+        ], dim=1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        weights = torch.arange(1, 25, dtype=dtype).view_as(actual)
+        grad, = torch.autograd.grad(actual, src, weights)
+        reference, = torch.autograd.grad(expected, src, weights)
+        torch.testing.assert_close(grad, reference, rtol=0, atol=0)
+
+        empty = src.new_empty(2, 0, 3, requires_grad=True)
+        for reduce in (layers.segment_max, layers.segment_sum):
+            out = reduce(empty, dst[:0], 4)
+            assert out.shape == actual.shape and out.count_nonzero() == 0
+            out.sum().backward()
+            assert empty.grad is not None and empty.grad.shape == empty.shape
+            empty.grad = None
+
+
+def test_17_zero_message_bias_finite_differences() -> None:
+    """A shared bias moves all tied maxima together, so its derivative is unique."""
+    torch.manual_seed(71)
+    graph = PupilFrequencyGraph.from_custom(
+        16, [(0, 0), (0, 1), (0, -1)], [(0, 1), (1, 0), (0, 2), (2, 0)], k_cut=2.0
+    )
+    masks = _make_synthetic_masks(2, 16, seed=707).double()
+    for name, model in [
+        ("B2", NaiveAttnMaxFDGNN(graph, rank=3, d_hidden=8)),
+        ("C2-L0", FDGNNModel(graph, rank=3, d_inv=8, d_eq=4, d_q=4, global_context="l0")),
+        ("C2-G2", FDGNNModel(graph, rank=3, d_inv=8, d_eq=4, d_q=4, d_g=8, global_context="g2")),
+    ]:
+        model.double().eval()
+        layer = model.layers[-1]
+        head = (layer.mlp_pair if name == "B2" else layer.mlp_msg_inv)[-1]
+        bias = head.bias
+        with torch.no_grad():
+            head.weight.zero_()
+            bias.zero_()
+        # Differentiate through the full mode head and SOCS renderer in fp64.
+        grad, = torch.autograd.grad(model(masks).mean(), bias)
+        step = 1e-5
+        fd = torch.empty_like(bias)
+        with torch.no_grad():
+            for i in range(bias.numel()):
+                bias[i] = step
+                plus = model(masks).mean()
+                bias[i] = -step
+                minus = model(masks).mean()
+                bias[i] = 0.0
+                fd[i] = (plus - minus) / (2 * step)
+        assert fd.norm() > 1e-8, f"{name} bias probe has no signal"
+        rel = float((grad - fd).norm() / fd.norm())
+        assert rel < 1e-8, f"{name} zero-message bias relative L2 error: {rel}"
+        print(f"  {name} zero-message bias relative L2 error: {rel:.3e}")
+
+
+def test_18_nonfinite_symmetry_diagnostics() -> None:
+    """Fail on one corrupt batch item at any transform, including after a perfect match."""
+    masks = torch.ones(2, 4, 4)
+    modes = torch.ones(2, 3, 1, dtype=torch.complex64)
+
+    class Constant(torch.nn.Module):
+        def forward(self, x):
+            return masks
+
+        forward_from_spectrum = forward
+
+        def predict_modes(self, x):
+            return modes
+
+        predict_modes_from_spectrum = predict_modes
+
+    model = Constant()
+    shifts = ((1, 0), (0, 1), (1, 1))
+    phases = (0.5, 1.0, 1.5)
+    # The baseline call (where present) precedes the three comparisons.
+    for diagnostic, transforms, owner, method, clean, calls, label in [
+        (shift_equivariance_error, shifts, model, "forward", masks, 4, "spatial"),
+        (shift_equivariance_error, shifts, metrics, "spectrum_from_intensity",
+         spectrum_from_intensity(masks), 4, "spectral"),
+        (shift_equivariance_error, shifts, model, "predict_modes", modes, 4, "modes"),
+        (global_phase_invariance_error, phases, model, "forward", masks, 2, "polarity"),
+        (global_phase_invariance_error, phases, model, "forward_from_spectrum", masks, 3, "phase"),
+        (global_phase_invariance_error, phases, model, "predict_modes_from_spectrum", modes, 4, "modes"),
+    ]:
+        for fault in (math.nan, math.inf, -math.inf):
+            bad = clean.clone()
+            bad[1, 0, 0] = complex(1, fault) if clean.is_complex() else fault
+            for position in range(calls):
+                outputs = [clean] * calls
+                outputs[position] = bad
+                with mock.patch.object(owner, method, side_effect=outputs):
+                    with TestCase().assertRaisesRegex(ValueError, f"Non-finite.*{label}"):
+                        diagnostic(model, masks, transforms)
+                assert model.training, "diagnostic did not restore training mode after failure"
+
+    # Norm overflow on a finite reference must not masquerade as zero relative error.
+    with mock.patch.object(model, "forward", return_value=torch.full_like(masks, 1e30)):
+        with TestCase().assertRaisesRegex(ValueError, "Non-finite.*relative L2"):
+            shift_equivariance_error(model, masks, shifts)
+
+    # Even a model that ignores its input must not let a bad phase pass.
+    with TestCase().assertRaisesRegex(ValueError, "Non-finite.*phase"):
+        global_phase_invariance_error(model, masks, (0.5, math.nan, 1.5))
+
+
 def _run_all() -> int:
     tests: List[Tuple[str, Callable[[], None]]] = [
         ("Test 1: Shift Equivariance (C2 0*Delta/1*Delta & B2 W1 Violation)", test_1_shift_equivariance_c2_and_b2_violation),
@@ -1033,6 +1201,9 @@ def _run_all() -> int:
         ("Test 13: Colab Gate Control, Resume & Summary", test_13_colab_gate_control_and_summary),
         ("Test 14: Frozen LF/CRLF Digests & Byte Tampering", test_14_frozen_text_hashes),
         ("Test 15: Colab Report, Checkpoint, Payload & Matrix Rejection", test_15_colab_rejects_stale_artifacts),
+        ("Test 16: Segment Max Zero Ties & Empty Graph", test_16_segment_max_gradients),
+        ("Test 17: End-to-End Zero Message Bias Gradients", test_17_zero_message_bias_finite_differences),
+        ("Test 18: Non-finite Shift, Phase & Mode Rejection", test_18_nonfinite_symmetry_diagnostics),
     ]
     passed = 0
     failed = 0

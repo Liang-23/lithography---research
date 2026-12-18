@@ -201,6 +201,33 @@ def diff_freq_error(
     }
 
 
+def _require_finite(x: torch.Tensor, label: str) -> None:
+    if not torch.isfinite(x).all():
+        raise ValueError(f"Non-finite value in {label} (NaN or Inf)")
+
+
+def _max_relative_l2(actual: torch.Tensor, expected: torch.Tensor, eps: float, label: str) -> float:
+    """Only return finite scalars to the across-transform max/mean reductions."""
+    _require_finite(actual, label)
+    _require_finite(expected, f"{label} reference")
+    batch = expected.shape[0]
+    num = torch.linalg.vector_norm((actual - expected).reshape(batch, -1), dim=1)
+    den = torch.linalg.vector_norm(expected.reshape(batch, -1), dim=1).clamp_min(eps)
+    rel = num / den
+    # Even finite inputs can overflow a norm. An infinite denominator can
+    # otherwise turn a nonzero error into a seemingly perfect zero.
+    _require_finite(torch.stack((num, den, rel)), f"{label} relative L2")
+    return float(rel.max().item())
+
+
+def _finite_max(values: torch.Tensor | Sequence[float], label: str) -> float:
+    """Check pixel errors or the entire transform sequence before taking its maximum."""
+    if not isinstance(values, torch.Tensor):
+        values = torch.tensor(values, dtype=torch.float64)
+    _require_finite(values, label)
+    return float(values.max().item())
+
+
 @torch.no_grad()
 def shift_equivariance_error(
     model: nn.Module,
@@ -213,6 +240,7 @@ def shift_equivariance_error(
     model.eval()
     try:
         m = _ensure_bhw(mask)
+        _require_finite(m, "shift input")
         h, w = m.shape[-2], m.shape[-1]
         I_0 = model(m)
         I_0_hat = spectrum_from_intensity(I_0)
@@ -231,32 +259,27 @@ def shift_equivariance_error(
             I_s = model(m_s)
             I_exp = torch.roll(I_0, shifts=(dy, dx), dims=(-2, -1))
 
-            sp_num = torch.linalg.vector_norm((I_s - I_exp).reshape(m.shape[0], -1), dim=-1)
-            sp_den = torch.linalg.vector_norm(I_exp.reshape(m.shape[0], -1), dim=-1).clamp_min(eps)
-            spatial_errs.append(float((sp_num / sp_den).max().item()))
+            label = f"shift {(dy, dx)}"
+            spatial_errs.append(_max_relative_l2(I_s, I_exp, eps, f"{label} spatial"))
 
             I_s_hat = spectrum_from_intensity(I_s)
             phase = -2.0 * math.pi * (qy * float(dy) / float(h) + qx * float(dx) / float(w))
             ramp = torch.complex(torch.cos(phase), torch.sin(phase)).to(I_0_hat.dtype)
             I_hat_exp = ramp * I_0_hat
-            fq_num = torch.linalg.vector_norm((I_s_hat - I_hat_exp).reshape(m.shape[0], -1), dim=-1)
-            fq_den = torch.linalg.vector_norm(I_hat_exp.reshape(m.shape[0], -1), dim=-1).clamp_min(eps)
-            spectral_errs.append(float((fq_num / fq_den).max().item()))
+            spectral_errs.append(_max_relative_l2(I_s_hat, I_hat_exp, eps, f"{label} spectral"))
 
             if has_modes and b_0 is not None:
                 b_s = model.predict_modes(m_s)
-                bm_num = torch.linalg.vector_norm((b_s - b_0).reshape(m.shape[0], -1), dim=-1)
-                bm_den = torch.linalg.vector_norm(b_0.reshape(m.shape[0], -1), dim=-1).clamp_min(eps)
-                mode_errs.append(float((bm_num / bm_den).max().item()))
+                mode_errs.append(_max_relative_l2(b_s, b_0, eps, f"{label} modes"))
 
         out = {
-            "max_spatial_rel_l2": max(spatial_errs) if spatial_errs else 0.0,
+            "max_spatial_rel_l2": _finite_max(spatial_errs, "shift spatial") if spatial_errs else 0.0,
             "mean_spatial_rel_l2": sum(spatial_errs) / max(len(spatial_errs), 1),
-            "max_spectral_rel_l2": max(spectral_errs) if spectral_errs else 0.0,
+            "max_spectral_rel_l2": _finite_max(spectral_errs, "shift spectral") if spectral_errs else 0.0,
             "mean_spectral_rel_l2": sum(spectral_errs) / max(len(spectral_errs), 1),
         }
         if mode_errs:
-            out["max_mode_rel_l2"] = max(mode_errs)
+            out["max_mode_rel_l2"] = _finite_max(mode_errs, "shift modes")
             out["mean_mode_rel_l2"] = sum(mode_errs) / len(mode_errs)
         return out
     finally:
@@ -275,20 +298,15 @@ def global_phase_invariance_error(
     model.eval()
     try:
         m = _ensure_bhw(mask)
+        _require_finite(m, "phase input")
         A_0 = mask_to_spectrum(m)
+        _require_finite(A_0, "phase spectrum")
         I_0 = model(m)
 
         # Always test real polarity flip M -> -M (phi_0 = pi)
         I_neg = model(-m)
-        neg_linf = float((I_neg - I_0).abs().max().item())
-        neg_rel_l2 = float(
-            (
-                torch.linalg.vector_norm((I_neg - I_0).reshape(m.shape[0], -1), dim=-1)
-                / torch.linalg.vector_norm(I_0.reshape(m.shape[0], -1), dim=-1).clamp_min(eps)
-            )
-            .max()
-            .item()
-        )
+        neg_rel_l2 = _max_relative_l2(I_neg, I_0, eps, "polarity flip")
+        neg_linf = _finite_max((I_neg - I_0).abs(), "polarity flip Linf")
 
         phase_linfs = [neg_linf]
         phase_rel_l2s = [neg_rel_l2]
@@ -297,31 +315,27 @@ def global_phase_invariance_error(
         if hasattr(model, "forward_from_spectrum"):
             b_0 = model.predict_modes_from_spectrum(A_0) if hasattr(model, "predict_modes_from_spectrum") else None
             for phi in phases:
+                if not math.isfinite(phi):
+                    raise ValueError(f"Non-finite phase angle: {phi}")
+                label = f"phase {phi}"
                 rot = complex(math.cos(phi), math.sin(phi))
                 A_rot = A_0 * rot
+                _require_finite(A_rot, f"{label} spectrum")
                 I_rot = model.forward_from_spectrum(A_rot)
-                phase_linfs.append(float((I_rot - I_0).abs().max().item()))
-                rel = (
-                    torch.linalg.vector_norm((I_rot - I_0).reshape(m.shape[0], -1), dim=-1)
-                    / torch.linalg.vector_norm(I_0.reshape(m.shape[0], -1), dim=-1).clamp_min(eps)
-                )
-                phase_rel_l2s.append(float(rel.max().item()))
+                phase_rel_l2s.append(_max_relative_l2(I_rot, I_0, eps, label))
+                phase_linfs.append(_finite_max((I_rot - I_0).abs(), f"{label} Linf"))
                 if b_0 is not None:
                     b_rot = model.predict_modes_from_spectrum(A_rot)
-                    mrel = (
-                        torch.linalg.vector_norm((b_rot - b_0).reshape(m.shape[0], -1), dim=-1)
-                        / torch.linalg.vector_norm(b_0.reshape(m.shape[0], -1), dim=-1).clamp_min(eps)
-                    )
-                    mode_rel_l2s.append(float(mrel.max().item()))
+                    mode_rel_l2s.append(_max_relative_l2(b_rot, b_0, eps, f"{label} modes"))
 
         out = {
             "polarity_flip_linf": neg_linf,
             "polarity_flip_rel_l2": neg_rel_l2,
-            "max_phase_linf": max(phase_linfs),
-            "max_phase_rel_l2": max(phase_rel_l2s),
+            "max_phase_linf": _finite_max(phase_linfs, "phase Linf"),
+            "max_phase_rel_l2": _finite_max(phase_rel_l2s, "phase relative L2"),
         }
         if mode_rel_l2s:
-            out["max_mode_phase_rel_l2"] = max(mode_rel_l2s)
+            out["max_mode_phase_rel_l2"] = _finite_max(mode_rel_l2s, "phase modes")
         return out
     finally:
         model.train(was_training)

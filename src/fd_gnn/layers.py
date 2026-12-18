@@ -36,10 +36,8 @@ from .fft_ops import _promote_complex_dtype, _promote_real_dtype, disable_autoca
 
 def segment_sum(src: torch.Tensor, dst_idx: torch.Tensor, num_nodes: int) -> torch.Tensor:
     """Out-of-place real segment sum: (B, P, C) -> (B, N, C)."""
-    bsz, n_edges, channels = src.shape
+    bsz, _, channels = src.shape
     out = torch.zeros(bsz, num_nodes, channels, dtype=src.dtype, device=src.device)
-    if n_edges == 0:
-        return out
     return out.index_add(1, dst_idx, src)
 
 
@@ -56,9 +54,13 @@ def segment_complex_sum(src: torch.Tensor, dst_idx: torch.Tensor, num_nodes: int
 def segment_max(src: torch.Tensor, dst_idx: torch.Tensor, num_nodes: int) -> torch.Tensor:
     """Out-of-place differentiable segment max returning exact 0 for isolated nodes (d_k=0)."""
     bsz, n_edges, channels = src.shape
-    out = torch.zeros(bsz, num_nodes, channels, dtype=src.dtype, device=src.device)
-    if n_edges == 0:
-        return out
+    # scatter_reduce backward counts an equal seed even with include_self=False.
+    # Only isolated nodes keep zero. Run the reduction even for an empty src
+    # so autograd returns an empty gradient instead of losing the connection.
+    seed = src.new_zeros(num_nodes)
+    if src.is_floating_point():
+        seed.index_fill_(0, dst_idx, -torch.inf)
+    out = seed.view(1, num_nodes, 1).expand(bsz, num_nodes, channels)
     idx_exp = dst_idx.view(1, n_edges, 1).expand(bsz, n_edges, channels)
     return out.scatter_reduce(1, idx_exp, src, reduce="amax", include_self=False)
 
