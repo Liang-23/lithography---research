@@ -8,7 +8,8 @@ spectral 1*Delta shift-equivariance error, and global-phase invariance error.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional, Sequence, Tuple
+from collections import Counter
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -122,6 +123,22 @@ def ssim(
     return (values if per_sample else values.mean()).float()
 
 
+def _contours(
+    p: torch.Tensor, t: torch.Tensor, threshold: Optional[float],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if threshold is None:
+        threshold = 0.5 * (t.amin((-2, -1), keepdim=True) + t.amax((-2, -1), keepdim=True))
+    p_bin, t_bin = p >= threshold, t >= threshold
+    inter = (p_bin & t_bin).sum((-2, -1))
+    union = (p_bin | t_bin).sum((-2, -1)).clamp_min(1)
+    return (p_bin != t_bin).float().mean((-2, -1)), inter.float() / union
+
+
+def contour_iou_per_mask(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    p, t = _image_pair(pred, target)
+    return _contours(p.float(), t.float(), None)[1]
+
+
 def edge_contour_error(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -146,19 +163,9 @@ def edge_contour_error(
     g_t = torch.sqrt(gx_t.square() + gy_t.square() + eps * eps)
     sobel_l1 = float(F.l1_loss(g_p, g_t).item())
 
-    if threshold is None:
-        t_min = t.amin(dim=(-2, -1), keepdim=True)
-        t_max = t.amax(dim=(-2, -1), keepdim=True)
-        thr = 0.5 * (t_min + t_max)
-    else:
-        thr = torch.tensor(float(threshold), dtype=dtype, device=dev)
-
-    p_bin = (p >= thr).float()
-    t_bin = (t >= thr).float()
-    contour_mae = float((p_bin - t_bin).abs().mean().item())
-    inter = (p_bin * t_bin).sum(dim=(-2, -1))
-    union = ((p_bin + t_bin) > 0.5).float().sum(dim=(-2, -1)).clamp_min(1.0)
-    contour_iou = float((inter / union).mean().item())
+    mae, iou = _contours(p, t, threshold)
+    contour_mae = mae.mean().item()
+    contour_iou = iou.mean().item()
 
     return {
         "sobel_grad_l1": sobel_l1,
@@ -234,6 +241,90 @@ def diff_freq_error(
 
 
 spectral_error_metrics = diff_freq_error
+
+
+def difference_set_mask(coords_yx: torch.Tensor, grid_size: Tuple[int, int]) -> torch.Tensor:
+    """Exact discrete K-K on a centered DFT grid, independent of the sparse MP stencil."""
+    h, w = grid_size
+    if h <= 0 or w <= 0:
+        raise ValueError("The DFT grid must have positive dimensions")
+    if (coords_yx.ndim != 2 or coords_yx.size(1) != 2 or not len(coords_yx)
+            or coords_yx.is_floating_point() or coords_yx.is_complex() or coords_yx.dtype == torch.bool):
+        raise ValueError("Expected a nonempty integer pupil of shape (N,2)")
+    y, x = coords_yx.long().unbind(1)
+    support = torch.zeros((h, w), dtype=torch.bool, device=y.device)
+    # Bound the temporary pair arrays for larger pupils.
+    for block in coords_yx.long().split(256):
+        qy = (block[:, :1] - y + h // 2) % h
+        qx = (block[:, 1:] - x + w // 2) % w
+        support[qy, qx] = True
+    return support
+
+
+def spectral_mse_decomposition(
+    pred: torch.Tensor, target: torch.Tensor, support: torch.Tensor, *, per_sample: bool = False,
+) -> Dict[str, Any]:
+    """Two independent partitions of spatial MSE. The exact in-band set includes DC."""
+    p, t = _image_pair(pred, target)
+    if p.is_complex() or t.is_complex():
+        raise ValueError("Spectral MSE requires real images")
+    if support.shape != p.shape[-2:] or support.dtype != torch.bool:
+        raise ValueError("K-K support must be an H by W boolean mask")
+    if not support[support.size(0) // 2, support.size(1) // 2]:
+        raise ValueError("K-K support must include DC")
+    residual = p.double() - t.double()
+    energy = spectrum_from_intensity(residual).abs().square()
+    h, w = support.shape
+    dc = energy[:, h // 2, w // 2]
+    flat = energy.flatten(1)
+    center = (h // 2) * w + w // 2
+    # Sum the AC coefficients directly so a large DC term cannot erase a small AC residual.
+    ac = flat[:, :center].sum(1) + flat[:, center + 1:].sum(1)
+    spatial = residual.square().mean((-2, -1))
+    inside = energy.masked_fill(~support, 0).sum((-2, -1))
+    outside = energy.masked_fill(support, 0).sum((-2, -1))
+    error = torch.maximum((dc + ac - spatial).abs(), (inside + outside - spatial).abs())
+    if not torch.isfinite(error).all() or (error > 1e-12 * (1 + spatial)).any():
+        raise FloatingPointError("Parseval check failed")
+    parts = dict(mse=spatial, dc_mse=dc, ac_mse=ac, in_band_mse=inside, out_of_band_mse=outside)
+    if per_sample:
+        return {**parts, "dc_mse_fraction": dc / torch.where(spatial > 0, spatial, 1.0),
+                "parseval_error": error}
+    means = {name: values.mean().item() for name, values in parts.items()}
+    return {**means, "dc_mse_fraction": means["dc_mse"] / means["mse"] if means["mse"] else 0.0,
+            "parseval_error": error.max().item()}
+
+
+def cross_family_donors(stems: Sequence[str], family_ids: Sequence[str]) -> List[int]:
+    """Derange a whole split. Sorting makes the pairs independent of loader order.
+
+    A block of siblings cannot overlap itself when rotated by the largest
+    family size, provided that no family owns more than half the split.
+    """
+    n = len(stems)
+    if (not n or len(family_ids) != n or len(set(stems)) != n
+            or not all(isinstance(s, str) and s.strip() for s in (*stems, *family_ids))):
+        raise ValueError("Cross-family shuffle requires unique stems and nonempty family IDs")
+    step = max(Counter(family_ids).values())
+    if 2 * step > n:
+        raise ValueError("No cross-family permutation exists for this split")
+    order = sorted(range(n), key=lambda i: (family_ids[i], stems[i]))
+    donors = [0] * n
+    for j, recipient in enumerate(order):
+        donors[recipient] = order[(j + step) % n]
+    return donors
+
+
+def gm_collapse_metrics(descriptors: torch.Tensor) -> Dict[str, float]:
+    """Population variability over all masks. No batch-wise centering."""
+    if descriptors.ndim != 2 or not all(descriptors.shape) or descriptors.is_complex():
+        raise ValueError("Expected real descriptors of shape (B,d_g)")
+    g = descriptors.double()
+    _require_finite(g, "g_M")
+    norm = g.norm(dim=1).mean().item()
+    std = g.std(dim=0, unbiased=False).norm().item()
+    return {"gm_mean_l2_norm": norm, "gm_inter_mask_std_l2": std,
+            "gm_collapse_ratio": std / (norm + 1e-12)}
 
 
 def _require_finite(x: torch.Tensor, label: str) -> None:
@@ -339,7 +430,7 @@ def global_phase_invariance_error(
     try:
         m = _ensure_bhw(mask)
         _require_finite(m, "phase input")
-        A_0 = mask_to_spectrum(m)
+        A_0 = getattr(model, "mask_spectrum", mask_to_spectrum)(m)
         _require_finite(A_0, "phase spectrum")
         I_0 = model(m)
         require_same_shape(I_0, m, "phase prediction/mask")

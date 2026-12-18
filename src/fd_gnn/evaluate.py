@@ -1,4 +1,4 @@
-"""Evaluation & W3/Symmetry Diagnostic CLI for METHOD-0003 / EXP-0004.
+"""Evaluation, spectral attribution and symmetry diagnostics for METHOD-0003.
 
 Usage example:
     python -m fd_gnn.evaluate \\
@@ -23,24 +23,32 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch.utils.data import DataLoader
 
-from .dataset import MetalSetDataset
+from .dataset import MetalSetDataset, build_ram_cache
 from .fft_ops import SparsePairRenderer, mask_to_spectrum
 from .graph_builder import PupilFrequencyGraph
 from .metrics import (
+    contour_iou_per_mask,
+    cross_family_donors,
     diff_freq_error,
+    difference_set_mask,
     edge_contour_error,
     global_phase_invariance_error,
+    gm_collapse_metrics,
     mse,
     nmse,
     physical_validity_diagnostics,
     require_same_shape,
     shift_equivariance_error,
+    spectral_mse_decomposition,
     ssim,
     validate_batch,
 )
-from .models import DIRECT_CNN_ACTIVATIONS, FDGNNModel, build_model, count_parameters, resolve_model_config
-from .run_metadata import run_metadata, sha256_file
-from .train import configured_manifests, load_config, resolve_device
+from .models import (
+    DIRECT_CNN_ACTIVATIONS, MODEL_NAMES, RESIST_HEAD_TYPES, FDGNNModel, build_model, count_parameters,
+    resolve_model_config, resolve_resist_head_type,
+)
+from .run_metadata import _check_fields, effective_config_hash, run_metadata, sha256_file
+from .train import configured_manifests, effective_training_config, load_config, resolve_device
 
 
 TEST_SHIFT_YX = (5, -7)
@@ -110,7 +118,7 @@ def run_w3_sparse_diagnostic(
     if not hasattr(model, "predict_modes"):
         return {"skipped": 1.0}
 
-    A_active = graph.extract_active_spectrum(mask_to_spectrum(masks))
+    A_active = graph.extract_active_spectrum(getattr(model, "mask_spectrum", mask_to_spectrum)(masks))
     b = model.predict_modes(masks)
     if b.shape[:2] != A_active.shape:
         raise ValueError("W3 modes/mask shape mismatch")
@@ -184,6 +192,52 @@ def _c2_energy(graph: PupilFrequencyGraph, reach: torch.Tensor, mask: torch.Tens
     return ((power * (power @ reach.T)).sum() / total.square().clamp_min(1e-24)).item()
 
 
+def _donor_bank(model: FDGNNModel, ds: MetalSetDataset, device: torch.device):
+    """One descriptor per recipient, in manifest order. Never retain full-set MP states."""
+    stems = [r["stem"] for r in ds.records]
+    families = [r.get("family_id") for r in ds.records]
+    donors = cross_family_donors(stems, families)
+    descriptors = []
+    # A fixed per-mask shape makes the actual scores independent of loader batching.
+    for mask, _, _ in ds:
+        spectrum = model.mask_spectrum(mask.unsqueeze(0).to(device))
+        if model.global_context == "g1":
+            _, aux = model.predict_modes_from_spectrum(spectrum, return_aux=True)
+            descriptors.append(aux["g_m"])
+        else:
+            descriptors.append(model.global_encoder(spectrum))
+    g = torch.cat(descriptors)
+    bank = {s: g[j:j + 1] for s, j in zip(stems, donors)}
+    donor_stems = {s: stems[j] for s, j in zip(stems, donors)}
+    return bank, donor_stems, gm_collapse_metrics(g)
+
+
+def _shuffle_scores(
+    predictions: torch.Tensor, shuffled: torch.Tensor, targets: torch.Tensor,
+) -> torch.Tensor:
+    require_same_shape(shuffled, predictions, "shuffled prediction")
+    delta = (shuffled - predictions).flatten(1)
+    relative = delta.norm(dim=1) / predictions.flatten(1).norm(dim=1).clamp_min(1e-12)
+    return torch.stack([
+        delta.abs().mean(1), delta.abs().amax(1), relative,
+        (shuffled.double() - targets.double()).square().mean((-2, -1)),
+        nmse(shuffled, targets, per_sample=True),
+    ], dim=1)
+
+
+def _family_shuffle_report(diffs: torch.Tensor, metrics: dict, donors: Dict[str, str]) -> dict:
+    delta = diffs[:, 4].mean().item() - metrics["nmse"]
+    return {
+        "permutation": "whole split sorted by (family_id, stem), rotated by largest family size",
+        "num_samples": len(diffs), "donor_by_stem": donors,
+        "mean_abs_diff": diffs[:, 0].mean().item(), "max_abs_diff": diffs[:, 1].max().item(),
+        "mean_rel_l2": diffs[:, 2].mean().item(),
+        "unshuffled_mse": metrics["mse"], "shuffled_mse": diffs[:, 3].mean().item(),
+        "unshuffled_nmse": metrics["nmse"], "shuffled_nmse": diffs[:, 4].mean().item(),
+        "delta_nmse_on_shuffle": delta, "rel_nmse_degradation": delta / (metrics["nmse"] + 1e-12),
+    }
+
+
 @torch.no_grad()
 def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     cfg_path = Path(args.config)
@@ -199,6 +253,16 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     use_amp = bool(getattr(args, "amp", False) and device.type == "cuda")
     manifests = configured_manifests(cfg_path, data_cfg)
     provenance = run_metadata(cfg_path, manifests, device)
+    exp5 = cfg.get("experiment_id") == "EXP-0005"
+    if exp5:
+        from .exp0005 import require_dispatch
+
+        case = require_dispatch(cfg_path, provenance)
+        if (args.split != "test" or args.max_samples is not None or not args.checkpoint
+                or use_amp or not args.w3_sparse_diagnostic or device.type != "cuda"
+                or Path(args.checkpoint).name != f"{case.model}_best.pt"
+                or Path(args.checkpoint).parent.name != case.context["variant"]):
+            raise ValueError("EXP-0005 requires the full dispatched test set and best checkpoint")
     image_size = int(data_cfg.get("image_size", 128))
     resize_mode = str(data_cfg.get("resize_mode", "area"))
     target_channel = str(data_cfg.get("target_channel", "litho"))
@@ -211,6 +275,10 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     if args.checkpoint is not None:
         checkpoint_sha256 = sha256_file(Path(args.checkpoint))
         ckpt_data = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        if exp5:
+            _check_fields(ckpt_data, {"model_name": case.model, "model_cfg": case.model_cfg,
+                                     "config": case.config}, "EXP-0005 checkpoint")
+            _check_fields(ckpt_data.get("provenance"), case.provenance, "EXP-0005 checkpoint")
         if "model_name" in ckpt_data:
             if model_name is not None and model_name != ckpt_data["model_name"]:
                 raise ValueError("--model conflicts with checkpoint model_name")
@@ -219,27 +287,45 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError("Must specify --model or provide a --checkpoint containing 'model_name'.")
 
     activation = getattr(args, "direct_cnn_activation", None)
+    head_type = getattr(args, "resist_head_type", None)
     if ckpt_data is not None:
         # A bare state_dict carries no activation. For packaged checkpoints
         # migrate the saved settings before merging any new YAML defaults.
         saved = ckpt_data.get("model_cfg", ckpt_data.get("config", {}).get("model", {}))
-        if "direct_cnn_activation" in saved or "resist_sigmoid_head" in saved:
+        if {"direct_cnn_activation", "resist_sigmoid_head", "resist_head_type"}.intersection(saved):
             saved = resolve_model_config(model_name, saved)
             if model_name == "direct_cnn":
                 for requested in (activation, model_cfg.get("direct_cnn_activation")):
                     if requested is not None and requested != saved["direct_cnn_activation"]:
                         raise ValueError("direct_cnn_activation conflicts with checkpoint")
-            elif args.resist_sigmoid_head is not None and args.resist_sigmoid_head != saved["resist_sigmoid_head"]:
-                raise ValueError("resist_sigmoid_head conflicts with checkpoint")
+            else:
+                saved_type = resolve_resist_head_type(saved.get("resist_head_type"), saved.get("resist_sigmoid_head"))
+                if head_type is not None and head_type != saved_type:
+                    raise ValueError("resist_head_type conflicts with checkpoint")
+                if args.resist_sigmoid_head is not None and resolve_resist_head_type(None, args.resist_sigmoid_head) != saved_type:
+                    raise ValueError("resist_sigmoid_head conflicts with checkpoint")
+                # A legacy scalar head has the same state_dict keys as an anchored one.
+                # Do not let a new YAML default silently reinterpret a saved calibration.
+                model_cfg.pop("resist_head_type", None)
         model_cfg.update(saved)
     model_cfg = resolve_model_config(
         model_name, model_cfg, resist_sigmoid_head=args.resist_sigmoid_head, direct_cnn_activation=activation,
+        resist_head_type=head_type,
     )
     model = build_model(model_name, graph, {"model": model_cfg}).to(device)
     if ckpt_data is not None:
         state = ckpt_data["model_state_dict"] if isinstance(ckpt_data, dict) and "model_state_dict" in ckpt_data else ckpt_data
         model.load_state_dict(state)
     model.eval()
+    if exp5:
+        effective = effective_training_config(cfg, model_cfg, model_name=model_name)
+        digest = effective_config_hash(effective)
+        if case.context["effective_config_sha256"] != digest:
+            raise ValueError("EXP-0005 evaluation config does not match the dispatched case")
+        if ckpt_data.get("effective_config") != effective:
+            raise ValueError("EXP-0005 training config conflicts with evaluation")
+        provenance.update(experiment_id="EXP-0005", stage=cfg["stage"], effective_config_sha256=digest,
+                          seed=cfg["train"]["seed"], rng_protocol=cfg["train"]["rng_protocol"])
 
     if args.split in manifests:
         ds = MetalSetDataset(
@@ -261,14 +347,28 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             max_samples=args.max_samples,
         )
 
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    cache = bool(cfg.get("train", {}).get("cache_resized_in_ram", False))
+    if cache:
+        build_ram_cache((ds,), 1024.0)
+    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=0 if cache else args.num_workers)
 
+    eval_start = _sync_time(device)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
     original = []
     shifted = []
     shuffle_diffs = []
+    per_mask_metrics = []
+    families = {r["stem"]: r.get("family_id") for r in getattr(ds, "records", ())}
+    support = difference_set_mask(graph.coords_yx, graph.grid_size).to(device)
+    spectral_parts = []
+    has_context = isinstance(model, FDGNNModel) and model.global_encoder is not None
+    upgraded = (exp5 or model_name in ("c2_g0", "c2_g2_film") or "resist_head_type" in model_cfg
+                or getattr(args, "cross_family_shuffle", False))
+    bank = None
+    if upgraded and has_context:
+        bank, donor_stems, collapse = _donor_bank(model, ds, device)
     latency_masks = []
     latency_count = 0
     latency_times = []
@@ -306,18 +406,42 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         if latency_count < 16:
             latency_masks.append(masks[: 16 - latency_count])
             latency_count += len(latency_masks[-1])
-        shuffle = isinstance(model, FDGNNModel) and model.global_encoder is not None and bsz >= 2
+        legacy_shuffle = has_context and not upgraded and bsz >= 2
         t0 = _sync_time(device)
         with torch.amp.autocast(device.type, enabled=use_amp):
-            if shuffle:
+            if bank is not None:
+                # Match the descriptor pass, even when the loader has a singleton tail.
+                pairs = [model(mask, return_aux=True) for mask in masks.split(1)]
+                preds = torch.cat([y for y, _ in pairs])
+            elif legacy_shuffle:
                 preds, aux = model(masks, return_aux=True)
             else:
                 preds = model(masks)
         latency_times.append((_sync_time(device) - t0) * 1000.0 / bsz)
         require_same_shape(preds, masks, "evaluation prediction/mask")
         preds = preds.float()
-        original.append(_per_sample(preds, targets))
-        if shuffle:
+        parts = spectral_mse_decomposition(preds, targets, support, per_sample=True)
+        spectral_parts.append(parts)
+        scores = _per_sample(preds, targets)
+        if upgraded:
+            scores = scores.double()
+            scores[:, 0] = parts["mse"]
+        original.append(scores)
+        rows = torch.stack([parts["mse"], scores[:, 1], parts["dc_mse"], parts["ac_mse"],
+                            contour_iou_per_mask(preds, targets)], dim=1).tolist()
+        for stem, values in zip(stems, rows):
+            per_mask_metrics.append({
+                "stem": stem, "family_id": families.get(stem),
+                **dict(zip(("mse", "nmse", "dc_mse", "ac_mse", "contour_iou"), values)),
+            })
+        if bank is not None:
+            shuffled = torch.cat([
+                model.render_with_shuffled_context(aux, bank[stem])
+                for stem, (_, aux) in zip(stems, pairs)
+            ])
+            shuffle_diffs.append(_shuffle_scores(preds, shuffled, targets))
+            del pairs
+        elif legacy_shuffle:
             # Only the descriptor is permuted. No hooks or persistent changes to the model.
             shuffled = model.render_with_shuffled_context(aux)
             require_same_shape(shuffled, masks, "shuffled prediction/mask")
@@ -329,7 +453,9 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         shifted_masks = torch.roll(masks, shifts=TEST_SHIFT_YX, dims=(-2, -1))
         shifted_targets = torch.roll(targets, shifts=TEST_SHIFT_YX, dims=(-2, -1))
         with torch.amp.autocast(device.type, enabled=use_amp):
-            shifted_preds = model(shifted_masks)
+            # Match the unshifted forward shape, including the last partial batch.
+            shifted_preds = (torch.cat([model(x) for x in shifted_masks.split(1)])
+                             if bank is not None else model(shifted_masks))
         require_same_shape(shifted_preds, shifted_masks, "shifted prediction/mask")
         shifted.append(_per_sample(shifted_preds.float(), shifted_targets))
         ec = edge_contour_error(preds, targets)
@@ -364,10 +490,20 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         for size in (1, 16) if size <= len(timing_batch)
     }
 
+    energies = {key: torch.cat([p[key] for p in spectral_parts]).mean().item()
+                for key in ("mse", "dc_mse", "ac_mse", "in_band_mse", "out_of_band_mse")}
+    spatial = energies.pop("mse")
+    energies["dc_mse_fraction"] = energies["dc_mse"] / spatial if spatial else 0.0
+    energies["parseval_error"] = torch.cat([p["parseval_error"] for p in spectral_parts]).max().item()
+    if upgraded:
+        # Reduce the same per-mask values used for the paired comparison.
+        total_contour_err = denom - math.fsum(row["contour_iou"] for row in per_mask_metrics)
     result: Dict[str, Any] = {
         **provenance,
         "checkpoint_sha256": checkpoint_sha256,
         "model": model_name,
+        "resist_head_type": getattr(model, "resist_head_type", "none"),
+        "cache_resized_in_ram": cache,
         "resist_sigmoid_head": bool(model_cfg.get("resist_sigmoid_head", False)),
         "direct_cnn_activation": model_cfg.get("direct_cnn_activation"),
         "amp_enabled": use_amp,
@@ -378,6 +514,7 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "k_cut": k_cut,
         "num_parameters": count_parameters(model),
         "num_samples": n_samples,
+        "per_mask_metrics": per_mask_metrics,
         "shifted_test_metrics": {
             "shift_yx": list(TEST_SHIFT_YX),
             "num_samples": sum(len(batch) for batch in shifted),
@@ -385,6 +522,7 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         },
         "metrics": {
             **_summarize(original),
+            **energies,
             "sobel_grad_l1": total_sobel / denom,
             "contour_mae": total_contour_mae / denom,
             "contour_err": total_contour_err / denom,
@@ -394,7 +532,7 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             "min_intensity": min_intensity,
             "neg_fraction": float(neg_pixels) / float(max(total_pixels, 1)),
             "max_hermitian_residual": max_hermitian,
-            "latency_ms_per_img": statistics.median(latency_times),
+            "latency_ms_per_img": latency_by_batch["1"] if exp5 else statistics.median(latency_times),
             "latency_ms_per_img_by_batch": latency_by_batch,
             "peak_vram_mb": (
                 float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
@@ -407,7 +545,12 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "global_phase_invariance_diag": phase.result(),
     }
 
-    if shuffle_diffs:
+    if bank is not None:
+        result["cross_mask_gm_shuffle_diag"] = _family_shuffle_report(
+            torch.cat(shuffle_diffs).cpu().double(), result["metrics"], donor_stems,
+        )
+        result["gm_collapse_diag"] = collapse
+    elif shuffle_diffs:
         diffs = torch.cat(shuffle_diffs).cpu().double()
         result["cross_mask_gm_shuffle_diag"] = {
             "permutation": "roll(+1) within each batch",
@@ -423,6 +566,9 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             w3.result() if sparse is not None else {"skipped": 1.0, "num_samples": 0, "worst_stem": None}
         )
 
+    if upgraded:
+        result.update(cache_build_sec=ds.cache_build_sec, cache_mb=ds.cache_bytes / 2**20,
+                      total_wall_sec=_sync_time(device) - eval_start)
     report = json.dumps(result, indent=2, allow_nan=False)
     if args.out_json is not None:
         out_path = Path(args.out_json)
@@ -435,14 +581,14 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def build_argparser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Evaluate METHOD-0003 / EXP-0004 models & physics diagnostics.")
+    p = argparse.ArgumentParser(description="Evaluate METHOD-0003 models & physics diagnostics.")
     p.add_argument("--config", type=str, required=True)
     p.add_argument("--data-root", type=str, required=True)
     p.add_argument(
         "--model",
         type=str,
         default=None,
-        choices=["b0", "b2", "c2_l0", "c2_g1", "c2_g2", "direct_cnn"],
+        choices=MODEL_NAMES,
         help="Model key (optional if --checkpoint contains 'model_name').",
     )
     p.add_argument("--checkpoint", type=str, default=None)
@@ -454,6 +600,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--amp", action="store_true", help="Enable CUDA AMP outside protected physics paths.")
     p.add_argument("--target-channel", type=str, default=None, choices=["litho", "resist", "printed"])
     p.add_argument("--direct-cnn-activation", choices=DIRECT_CNN_ACTIVATIONS, help="Spatial DirectCNN output activation.")
+    p.add_argument("--resist-head-type", choices=RESIST_HEAD_TYPES)
+    p.add_argument("--cross-family-shuffle", action="store_true", help="Also opt legacy models into whole-split attribution.")
     p.add_argument("--resist-sigmoid-head", dest="resist_sigmoid_head", action="store_true", default=None)
     p.add_argument("--no-resist-sigmoid-head", dest="resist_sigmoid_head", action="store_false")
     p.add_argument("--w3-sparse-diagnostic", action="store_true")

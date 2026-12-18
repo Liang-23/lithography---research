@@ -10,7 +10,7 @@ authority_scope: data-provenance-only
 created_by: ai
 content_origin: mixed
 created_at: 2026-09-21
-updated_at: 2026-12-15
+updated_at: 2026-12-18
 owner: project-lead
 review_status: unreviewed
 reviewed_by:
@@ -23,7 +23,7 @@ source_ids: []
 parent_data_ids: []
 hypothesis_ids: []
 method_ids: [METHOD-0001, METHOD-0002, METHOD-0003]
-experiment_ids: [EXP-0002, EXP-0004]
+experiment_ids: [EXP-0002, EXP-0004, EXP-0005]
 decision_ids: []
 supersedes:
 superseded_by:
@@ -136,6 +136,7 @@ Earlier ungrouped external split manifests recorded on `2026-09-21` ($13{,}138$ 
 ## 5. Permitted and prohibited claims (`EV-0007` epistemic boundaries)
 
 - **Permitted use**: Controlled forward-surrogate feasibility, symmetry/architecture ablation, and baseline comparison experiments on the frozen $16{,}422$-quadruple family-grouped manifests (`EXP-0004` after explicit project-lead Plan approval, or `EXP-0002` after plan freeze), with targets explicitly labeled as unverified encoded grayscale proxies (`litho`, `resist`).
+- **`EXP-0005` (preregistered)** — On 2026-12-18 the project lead authorized read-only reuse of the frozen `EXP-0004` pilot splits ($1{,}000/200/200$) for the seven `METHOD-0003` ablation runs in `06_Experiments/EXP-0005/Plan.md`. `EV-0007` remains `unverified`.
 - **Prohibited from this record alone**:
   - Claims of calibrated optical aerial intensity, verified physical units, or known physical dose/defocus/threshold scaling of `litho`, `resist`, or `printed`.
   - Claims that the local `MetalSet` PNGs were verified to originate from the official `SRC-0014` simulator commit or any specific optical kernel set.

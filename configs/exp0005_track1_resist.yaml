@@ -1,0 +1,42 @@
+# EXP-0005 draft. The approved matrix chooses the model and readout per case.
+experiment_id: EXP-0005
+stage: track1_resist
+
+data:
+  image_size: 128
+  resize_mode: area
+  target_channel: resist
+  train_manifest: 06_Experiments/EXP-0004/manifests/pilot_train.csv
+  val_manifest: 06_Experiments/EXP-0004/manifests/pilot_val.csv
+  test_manifest: 06_Experiments/EXP-0004/manifests/pilot_test.csv
+  train_random_shift: false
+
+graph:
+  k_cut: 16
+
+model:
+  rank: 12
+  num_layers: 2
+  d_inv: 64
+  d_eq: 16
+  d_q: 16
+  d_g: 64
+  pad_factor: 2
+  input_fft_fp64: true
+  eps: 1.0e-8
+  softmod_tau: 1.0
+  use_equivariant_stream: true
+  resist_head_type: anchored_sigmoid
+
+train:
+  rng_protocol: exp0004-v2
+  seed: 42
+  epochs: 50
+  early_stop: false
+  batch_size: 8
+  lr: 0.001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  ssim_weight: 0.0
+  cache_resized_in_ram: true
+  num_workers: 0

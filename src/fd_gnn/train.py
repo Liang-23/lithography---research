@@ -1,4 +1,4 @@
-"""Training CLI for METHOD-0003 / EXP-0004 Ablation Suite.
+"""Training CLI for the METHOD-0003 ablation suites.
 
 Usage example:
     python -m fd_gnn.train \\
@@ -45,8 +45,11 @@ from .metrics import (
     ssim,
     validate_batch,
 )
-from .models import DIRECT_CNN_ACTIVATIONS, build_model, count_parameters, resolve_model_config
-from .run_metadata import run_metadata, sha256_file
+from .models import (
+    DIRECT_CNN_ACTIVATIONS, MODEL_NAMES, RESIST_HEAD_TYPES, ResistSigmoidHead,
+    build_model, count_parameters, resolve_model_config, resolve_resist_head_type,
+)
+from .run_metadata import effective_config_hash, run_metadata, sha256_file
 
 
 def _parse_scalar(raw: str) -> Any:
@@ -312,6 +315,51 @@ def _data_loaders(
     return train_loader, val_loader
 
 
+def effective_training_config(
+    cfg: Dict[str, Any], model_cfg: Dict[str, Any], *, model_name: str, **overrides: Any,
+) -> Dict[str, Any]:
+    """Resolve head-specific AdamW defaults identically for the runner and trainer."""
+    train_cfg = {**cfg.get("train", {}), **overrides}
+    head = resolve_resist_head_type(model_cfg.get("resist_head_type"), model_cfg.get("resist_sigmoid_head", False))
+    if head != "none":
+        # The boolean-only EXP-0004 path keeps the original joint optimizer.
+        scalar = head in ("anchored_sigmoid", "legacy_sigmoid") and "resist_head_type" in model_cfg
+        mult = float(train_cfg.get("resist_head_lr_mult", 10.0 if scalar else 1.0))
+        decay = float(train_cfg.get("resist_head_weight_decay", 0.0 if scalar else train_cfg.get("weight_decay", 1e-4)))
+        if not (math.isfinite(mult) and mult > 0 and math.isfinite(decay) and decay >= 0):
+            raise ValueError("Invalid resist head learning rate multiplier or weight decay")
+        train_cfg.update(resist_head_lr_mult=mult, resist_head_weight_decay=decay)
+    return {**cfg, "model_name": model_name, "model": model_cfg, "train": train_cfg}
+
+
+def build_optimizer(
+    model: torch.nn.Module, lr: float, weight_decay: float,
+    resist_head_lr_mult: Optional[float] = None, resist_head_weight_decay: Optional[float] = None,
+) -> torch.optim.AdamW:
+    """Keep a single base group for legacy training. Cosine decay applies to both groups."""
+    head = getattr(model, "resist_head", None)
+    if head is None:
+        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scalar = isinstance(head, ResistSigmoidHead)
+    mult = (10.0 if scalar else 1.0) if resist_head_lr_mult is None else resist_head_lr_mult
+    decay = (0.0 if scalar else weight_decay) if resist_head_weight_decay is None else resist_head_weight_decay
+    head_params = list(head.parameters())
+    head_ids = {id(p) for p in head_params}
+    base = [p for p in model.parameters() if id(p) not in head_ids]
+    return torch.optim.AdamW([
+        {"params": base, "name": "base"},
+        {"params": head_params, "name": "resist_head", "lr": lr * mult, "weight_decay": decay},
+    ], lr=lr, weight_decay=weight_decay)
+
+
+@torch.no_grad()
+def _scalar_head_metrics(head: ResistSigmoidHead) -> Dict[str, float]:
+    return {
+        "scale": head.scale.item(), "bias": head.bias.item(),
+        "zero_response": head(head.bias.new_zeros(1)).item(),
+    }
+
+
 def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path)
@@ -319,9 +367,11 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     graph_cfg = cfg.get("graph", {})
     model_cfg = resolve_model_config(
         args.model, cfg.get("model", {}), resist_sigmoid_head=args.resist_sigmoid_head,
+        resist_head_type=getattr(args, "resist_head_type", None),
         direct_cnn_activation=getattr(args, "direct_cnn_activation", None),
     )
     train_cfg = cfg.get("train", {})
+    exp5 = cfg.get("experiment_id") == "EXP-0005"
 
     if args.target_channel is not None:
         data_cfg["target_channel"] = args.target_channel
@@ -332,10 +382,18 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     use_amp = bool(args.amp and device.type == "cuda")
     manifests = configured_manifests(cfg_path, data_cfg)
     provenance = run_metadata(cfg_path, manifests, device)
+    if exp5:
+        from .exp0005 import require_dispatch
+
+        case = require_dispatch(cfg_path, provenance)
+        if (args.smoke_test or args.max_train_samples is not None or args.max_val_samples is not None
+                or not use_amp or args.model != case.model or model_cfg != case.model_cfg
+                or Path(args.output_dir).name != case.context["variant"]):
+            raise ValueError("EXP-0005 requires the full dispatched training case")
     stopping = EarlyStopping(
         patience=getattr(args, "early_stop_patience", 15),
         min_epoch=getattr(args, "early_stop_min_epoch", 10),
-        enabled=not (args.smoke_test or getattr(args, "no_early_stop", False)),
+        enabled=bool(train_cfg.get("early_stop", True)) and not (args.smoke_test or getattr(args, "no_early_stop", False)),
     )
 
     image_size = int(data_cfg.get("image_size", 128))
@@ -361,6 +419,33 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
     if epochs <= 0:
         raise ValueError("--epochs must be positive")
+
+    cache_resized_in_ram = bool(
+        getattr(args, "cache_resized_in_ram", False) or train_cfg.get("cache_resized_in_ram", False)
+    )
+    if getattr(args, "no_cache_resized_in_ram", False):
+        cache_resized_in_ram = False
+    if cache_resized_in_ram:
+        num_workers = 0
+    head_overrides = {
+        key: getattr(args, key) for key in ("resist_head_lr_mult", "resist_head_weight_decay")
+        if getattr(args, key, None) is not None
+    }
+    effective = effective_training_config(
+        cfg, model_cfg, model_name=args.model, seed=seed, epochs=epochs, batch_size=batch_size, lr=lr, weight_decay=weight_decay,
+        grad_clip=grad_clip, ssim_weight=ssim_weight, num_workers=num_workers, early_stop=stopping.enabled,
+        cache_resized_in_ram=cache_resized_in_ram, **head_overrides,
+    )
+    head_options = {key: effective["train"][key] for key in ("resist_head_lr_mult", "resist_head_weight_decay")
+                    if key in effective["train"]}
+    head_type = getattr(model, "resist_head_type", "none")
+    if exp5:
+        effective_hash = effective_config_hash(effective)
+        if case.context["effective_config_sha256"] != effective_hash:
+            raise ValueError("EXP-0005 effective config does not match the dispatched case")
+        provenance.update(experiment_id="EXP-0005", stage=cfg["stage"], effective_config_sha256=effective_hash,
+                          seed=seed, rng_protocol=train_cfg["rng_protocol"])
+    provenance.update(resist_head_type=head_type, **head_options)
 
     if "train" in manifests:
         train_ds = MetalSetDataset(
@@ -402,16 +487,17 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             max_samples=max_val or 2,
         )
 
-    cache_resized_in_ram = getattr(args, "cache_resized_in_ram", False)
     cache_build_sec = cache_mb = 0.0
     if cache_resized_in_ram:
         build_ram_cache((train_ds, val_ds), getattr(args, "max_cache_mb", 1024.0))
         cache_build_sec = train_ds.cache_build_sec + val_ds.cache_build_sec
         cache_mb = (train_ds.cache_bytes + val_ds.cache_bytes) / 2**20
-        num_workers = 0  # Keep both caches in the training process.
     train_loader, val_loader = _data_loaders(train_ds, val_ds, batch_size, num_workers, device, seed)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    if "resist_head_type" not in model_cfg and not (head_overrides or train_cfg.keys() & head_options.keys()):
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    else:
+        optimizer = build_optimizer(model, lr, weight_decay, **head_options)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
     scaler = (
         torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -437,6 +523,7 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         n_tr = 0
         ep_t0 = time.perf_counter()
         lr_used = float(optimizer.param_groups[0]["lr"])
+        head_lr_used = float(optimizer.param_groups[-1]["lr"])
         order = hashlib.sha256()
         for masks, targets, stems in train_loader:
             validate_batch(masks, targets, stems)
@@ -478,12 +565,16 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             "epoch_sec": ep_sec,
             **{f"val_{k}": v for k, v in val_metrics.items()},
         }
+        if getattr(model, "resist_head", None) is not None:
+            row["resist_head_lr"] = head_lr_used
+            if isinstance(model.resist_head, ResistSigmoidHead):
+                row["resist_head"] = _scalar_head_metrics(model.resist_head)
         history.append(row)
 
         best_val_mse = min(best_val_mse, val_metrics["mse"])
         checkpoint_meta = dict(
             model_name=args.model, config=cfg, model_cfg=model_cfg, epoch=epoch,
-            val_metrics=val_metrics, provenance=provenance,
+            val_metrics=val_metrics, provenance=provenance, effective_config=effective,
         )
         if stopping.update(epoch, val_metrics["nmse"]):
             save_checkpoint(best_ckpt, model, **checkpoint_meta)
@@ -518,6 +609,9 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
     summary = {
         **provenance,
+        "effective_config": effective,
+        "num_train_samples": len(train_ds),
+        "num_val_samples": len(val_ds),
         "checkpoint_sha256": sha256_file(best_ckpt),
         "last_checkpoint_sha256": sha256_file(last_ckpt),
         "diagnostic_checkpoint": best_ckpt.name,
@@ -563,15 +657,15 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def build_argparser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Train METHOD-0003 / EXP-0004 FD-GNN & baselines.")
+    p = argparse.ArgumentParser(description="Train METHOD-0003 FD-GNN & baselines.")
     p.add_argument("--config", type=str, required=True, help="Path to YAML/JSON config file.")
     p.add_argument("--data-root", type=str, required=True, help="Path to MetalSet root directory.")
     p.add_argument(
         "--model",
         type=str,
         required=True,
-        choices=["b0", "b2", "c2_l0", "c2_g1", "c2_g2", "direct_cnn"],
-        help="Model key from EXP-0004 ablation ladder.",
+        choices=MODEL_NAMES,
+        help="Model key from the ablation ladder.",
     )
     p.add_argument("--output-dir", type=str, default="output/exp0004_runs", help="Output directory for logs/ckpts.")
     p.add_argument("--epochs", type=int, default=None, help="Override epoch count.")
@@ -584,16 +678,21 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="auto", help="Device: auto, cpu, cuda, cuda:0.")
     p.add_argument("--amp", action="store_true", help="Enable CUDA AMP (complex/FFT remain fp32-safe).")
     p.add_argument("--num-workers", type=int, default=None, help="Override DataLoader workers.")
-    p.add_argument(
+    cache = p.add_mutually_exclusive_group()
+    cache.add_argument(
         "--cache-resized-in-ram", action="store_true",
         help="Cache resized train/val pairs in RAM and use zero DataLoader workers.",
     )
+    cache.add_argument("--no-cache-resized-in-ram", action="store_true", help="Override a cached YAML default.")
     p.add_argument(
         "--max-cache-mb", type=float, default=1024.0,
         help="Combined train/val cache limit in MiB (default: 1024).",
     )
     p.add_argument("--target-channel", type=str, default=None, choices=["litho", "resist", "printed"])
     p.add_argument("--direct-cnn-activation", choices=DIRECT_CNN_ACTIVATIONS, help="Spatial DirectCNN output activation.")
+    p.add_argument("--resist-head-type", choices=RESIST_HEAD_TYPES)
+    p.add_argument("--resist-head-lr-mult", type=float)
+    p.add_argument("--resist-head-weight-decay", type=float)
     p.add_argument(
         "--resist-sigmoid-head",
         dest="resist_sigmoid_head",

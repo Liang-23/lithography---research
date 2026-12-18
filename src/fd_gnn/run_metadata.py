@@ -1,4 +1,4 @@
-"""Read-only EXP-0004 provenance and split checks shared by the two CLIs."""
+"""Read-only provenance and split checks shared by the two CLIs and Colab."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import platform
 import re
 import subprocess
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -25,6 +26,11 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def effective_config_hash(cfg: dict) -> str:
+    encoded = json.dumps(cfg, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def frozen_text_hashes(raw: bytes, expected: Optional[str] = None) -> Tuple[str, str]:
@@ -114,6 +120,7 @@ def input_hashes(config: Path, manifests: Dict[str, Path]) -> Dict[str, Any]:
 # these through both subprocesses into the original artifacts, never retrofit
 # identity onto a previously written evaluation.
 COLAB_CONTEXT = "EXP0004_COLAB_CONTEXT"
+EXP0005_COLAB_CONTEXT = "EXP0005_COLAB_CONTEXT"
 _CONTEXT_FIELDS = (
     "experiment_id", "stage", "variant", "plan_sha256", "payload_sha256", "effective_config_sha256", "seed",
 )
@@ -136,10 +143,15 @@ def run_metadata(config: Path, manifests: Dict[str, Path], device: torch.device)
     import torch
 
     context = {}
-    if COLAB_CONTEXT in os.environ:
-        context = json.loads(os.environ[COLAB_CONTEXT])
+    keys = [key for key in (COLAB_CONTEXT, EXP0005_COLAB_CONTEXT) if key in os.environ]
+    if keys:
+        if len(keys) != 1:
+            raise ValueError("Conflicting Colab experiments")
+        context = json.loads(os.environ[keys[0]])
         if not isinstance(context, dict) or context.keys() != set(_CONTEXT_FIELDS):
             raise ValueError("Invalid Colab provenance fields")
+        if context["experiment_id"] != ("EXP-0005" if keys[0] == EXP0005_COLAB_CONTEXT else "EXP-0004"):
+            raise ValueError("Mismatched Colab experiment")
         dirty = colab_git_dirty()
     else:
         status = _git("status", "--porcelain")
@@ -157,23 +169,42 @@ def run_metadata(config: Path, manifests: Dict[str, Path], device: torch.device)
     }
 
 
-def require_phase_c(plan_path: Path, git_sha: str) -> str:
+def require_phase_c(plan_path: Path, git_sha: str, *, experiment_id: str = "EXP-0004") -> str:
     """Recheck live authorization and repository state before running, resuming or exporting."""
-    import yaml
-
     raw = plan_path.read_bytes()
     _, plan_hash = frozen_text_hashes(raw)
     lines = raw.decode("utf-8").splitlines()
     if not lines or lines[0] != "---" or "---" not in lines[1:]:
         raise RuntimeError("Phase C requires Plan frontmatter")
-    plan = yaml.safe_load("\n".join(lines[1:lines.index("---", 1)]))
+    frontmatter = "\n".join(lines[1:lines.index("---", 1)])
+    try:
+        import yaml
+    except ImportError:
+        # A missing parser must never turn an unsigned Plan into permission.
+        raise RuntimeError("Phase C requires PyYAML to verify the frozen Plan") from None
+    plan = yaml.safe_load(frontmatter)
     if (not isinstance(plan, dict)
-            or plan.get("experiment_id", plan.get("id")) != "EXP-0004"
+            or experiment_id not in ("EXP-0004", "EXP-0005")
+            or plan.get("experiment_id", plan.get("id")) != experiment_id
             or plan.get("experiment_state") not in ("preregistered", "running")
             or plan.get("approval_status") != "approved"
             or not all(plan.get(k) and str(plan[k]).strip() for k in ("approved_by", "approval_ref", "plan_frozen_at"))):
-        raise RuntimeError("Phase C requires an approved, frozen EXP-0004/Plan.md")
-    if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", git_sha)
+        raise RuntimeError(f"Phase C requires an approved, frozen {experiment_id}/Plan.md")
+    if experiment_id == "EXP-0005":
+        if (plan.get("id") != experiment_id or plan.get("type") != "experiment-plan"
+                or plan.get("lifecycle_status") != "active" or plan.get("review_status") != "approved"
+                or plan.get("approved_by") != "project-lead"
+                or plan.get("method_ids") != ["METHOD-0003"] or plan.get("data_ids") != ["DATA-0001"]
+                or any(not isinstance(plan.get(k), str) or not plan[k].strip()
+                       for k in ("reviewed_by", "approval_ref"))):
+            raise RuntimeError("Phase C requires EXP-0005 project-lead sign-off")
+        frozen = str(plan["plan_frozen_at"])
+        try:
+            if date.fromisoformat(frozen).isoformat() != frozen:
+                raise ValueError
+        except ValueError:
+            raise RuntimeError("Phase C requires an ISO freeze date (YYYY-MM-DD)") from None
+    if (not git_sha or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", git_sha)
             or _git("rev-parse", "HEAD") != git_sha or colab_git_dirty() is not False):
         raise RuntimeError("Phase C requires the original clean Git checkout")
     return plan_hash
@@ -227,11 +258,10 @@ def colab_case_identity(
         model, cfg["model"], direct_cnn_activation=activation,
         resist_sigmoid_head=None if head_flag is None else head_flag == "--resist-sigmoid-head",
     )
-    effective = json.dumps({**cfg, "model": model_cfg}, sort_keys=True, separators=(",", ":"), allow_nan=False)
     context = {
         "experiment_id": "EXP-0004", "stage": stage, "variant": variant,
         "plan_sha256": plan_sha256, "payload_sha256": pilot["payload_sha256"],
-        "effective_config_sha256": hashlib.sha256(effective.encode("utf-8")).hexdigest(),
+        "effective_config_sha256": effective_config_hash({**cfg, "model": model_cfg}),
         "seed": int(cfg["train"].get("seed", 42)),
     }
     provenance = {**context, "git_sha": git_sha, "git_dirty": False, **hashes}

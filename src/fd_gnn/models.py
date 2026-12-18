@@ -1,13 +1,12 @@
-"""Model Suite for METHOD-0003 / EXP-0004 Ablation Ladder.
+"""Model suite for METHOD-0003 / EXP-0004 and EXP-0005.
 
 Models implemented:
 - StaticSOCSBaseline (`b0`): Mandatory W5 fixed-optics mask-independent baseline b_r(k) + Alt 4 SOCS-FFT.
 - NaiveAttnMaxFDGNN (`b2`): METHOD-0003 working candidate (raw [Re, Im] Attn+Max) + Alt 4 SOCS-FFT.
-- FDGNNModel (`c2_l0`, `c2_g1`, `c2_g2`): Alt 1 Dual-Stream Equivariant MPNN + Bidirectional D_q
-  4-Point Trispectrum + optional Shift-Invariant G1/G2 + Alt 4 SOCS-FFT.
+- FDGNNModel: Alt 1 Dual-Stream Equivariant MPNN + Bidirectional D_q
+  4-Point Trispectrum + optional G0/G1/G2 or multi-band FiLM + Alt 4 SOCS-FFT.
 - DirectCNNBaseline (`direct_cnn`): Compact 4-block residual spatial CNN with matched parameter budget.
-- Optional ResistSigmoidHead: Strictly pointwise (1*Delta shift-equivariant) learnable scalar
-  sigmoid(a * I + c) enabled ONLY for the W5 resist nonlinearity probe.
+- Optional pointwise and circular resist readouts downstream of SOCS-FFT.
 """
 
 from __future__ import annotations
@@ -27,9 +26,15 @@ from .fft_ops import (
     mask_to_spectrum,
     safe_complex_abs,
 )
-from .global_context import ShiftInvariantG1Encoder, ShiftInvariantG2Encoder
+from .global_context import (
+    ConstantG0Encoder, ShiftInvariantG1Encoder, ShiftInvariantG2Encoder, ShiftInvariantMultiBandG2Encoder,
+)
 from .graph_builder import PupilFrequencyGraph
-from .layers import Alt1DualStreamLayer, NaiveAttnMaxLayer
+from .layers import Alt1DualStreamLayer, NaiveAttnMaxLayer, ZeroInitLinear
+
+
+MODEL_NAMES = ("b0", "b2", "c2_l0", "c2_g0", "c2_g1", "c2_g2", "c2_g2_film", "direct_cnn")
+RESIST_HEAD_TYPES = ("none", "legacy_sigmoid", "anchored_sigmoid", "circular_cnn", "circular_cnn_film")
 
 
 class ResistSigmoidHead(nn.Module):
@@ -46,6 +51,105 @@ class ResistSigmoidHead(nn.Module):
     def forward(self, intensity: torch.Tensor) -> torch.Tensor:
         with disable_autocast(intensity.device):
             return torch.sigmoid(self.scale * intensity.to(_promote_real_dtype(intensity.dtype)) + self.bias)
+
+
+class ResistAnchoredSigmoidHead(ResistSigmoidHead):
+    """Normalized pointwise sigmoid, with optional exact anchoring at zero intensity."""
+
+    def __init__(self, init_scale: float = 15.0, init_bias: float = -6.0, anchored: bool = True) -> None:
+        super().__init__(init_scale, init_bias)
+        self.anchored = anchored
+
+    def forward(self, intensity: torch.Tensor) -> torch.Tensor:
+        with disable_autocast(intensity.device):
+            dtype = _promote_real_dtype(torch.promote_types(intensity.dtype, self.scale.dtype))
+            if not self.anchored:
+                return torch.sigmoid(self.scale.to(dtype) * intensity.to(dtype) + self.bias.to(dtype))
+            # Subtracting nearby FP32 sigmoid values loses relative precision
+            # in the dark regime. Evaluate the scalar map in FP64, cast once.
+            x = intensity.double()
+            c = self.bias.double().expand_as(x)
+            response = torch.sigmoid(self.scale.double() * x + c)
+            floor = torch.sigmoid(c)
+            anchored = (response - floor) / (1.0 - floor).clamp_min(1e-6)
+            # Keep the upper end open even if sigmoid saturates in machine precision.
+            upper = 1.0 - torch.finfo(dtype).eps / 2
+            return anchored.clamp(0.0, upper).to(dtype)
+
+
+def _circular_conv(in_channels: int, out_channels: int) -> nn.Conv2d:
+    return nn.Conv2d(in_channels, out_channels, 3, stride=1, padding=1, padding_mode="circular", bias=False)
+
+
+class _CircularResistBlock(nn.Module):
+    def __init__(self, channels: int, film_dim: int) -> None:
+        super().__init__()
+        self.conv = _circular_conv(channels, channels)
+        self.norm = nn.GroupNorm(math.gcd(8, channels), channels)
+        self.film = ZeroInitLinear(film_dim, 2 * channels) if film_dim else None
+
+    def forward(self, x: torch.Tensor, g_m: Optional[torch.Tensor]) -> torch.Tensor:
+        feat = self.norm(self.conv(x))
+        if self.film is not None:
+            gamma, beta = self.film(g_m)[:, :, None, None].chunk(2, dim=1)
+            feat = (1.0 + gamma) * feat + beta
+        return x + F.silu(feat)
+
+
+class CircularResistHead(nn.Module):
+    """One-pass, stride-one resist stage. Accept B1HW or the renderer's BHW."""
+
+    def __init__(
+        self, hidden_channels: int = 24, num_blocks: int = 3, init_bias: float = -4.0,
+        use_film: bool = False, d_g: int = 64,
+    ) -> None:
+        super().__init__()
+        if hidden_channels < 1 or num_blocks < 1 or (use_film and d_g < 1):
+            raise ValueError("Invalid circular resist head dimensions")
+        self.use_film, self.d_g = use_film, d_g
+        self.stem = nn.Sequential(
+            _circular_conv(1, hidden_channels),
+            nn.GroupNorm(math.gcd(8, hidden_channels), hidden_channels),
+            nn.SiLU(),
+        )
+        self.blocks = nn.ModuleList([
+            _CircularResistBlock(hidden_channels, d_g if use_film else 0) for _ in range(num_blocks)
+        ])
+        self.out_conv = nn.Conv2d(hidden_channels, 1, kernel_size=1)
+        # Start near the dark prior without cutting the gradient to the stem.
+        with torch.no_grad():
+            self.out_conv.weight.mul_(0.25)
+        nn.init.constant_(self.out_conv.bias, init_bias)
+
+    def forward(self, intensity: torch.Tensor, g_m: Optional[torch.Tensor] = None) -> torch.Tensor:
+        with disable_autocast(intensity.device):
+            x = intensity.unsqueeze(1) if intensity.ndim == 3 else intensity
+            if x.ndim != 4 or x.shape[1] != 1 or x.is_complex():
+                raise ValueError("Resist intensity must be real BHW or B1HW")
+            dtype = _promote_real_dtype(torch.promote_types(x.dtype, self.out_conv.weight.dtype))
+            if self.use_film:
+                if g_m is None or g_m.shape != (len(x), self.d_g) or g_m.is_complex():
+                    raise ValueError("Resist FiLM requires a real descriptor per mask")
+                g_m = g_m.to(dtype)
+            if self.out_conv.weight.dtype != dtype:
+                # B0 can render a higher precision spectrum than its parameter dtype.
+                params = {name: p.to(dtype) for name, p in self.named_parameters()}
+                return torch.func.functional_call(self, params, (intensity, g_m))
+            feat = self.stem(x.to(dtype))
+            for block in self.blocks:
+                feat = block(feat, g_m)
+            result = torch.sigmoid(self.out_conv(feat))
+            return result.squeeze(1) if intensity.ndim == 3 else result
+
+
+def resolve_resist_head_type(head_type: Optional[str], legacy: bool = False) -> str:
+    if head_type is None:
+        return "legacy_sigmoid" if legacy else "none"
+    if head_type not in RESIST_HEAD_TYPES:
+        raise ValueError(f"Invalid resist_head_type: {head_type!r}")
+    if legacy and head_type != "legacy_sigmoid":
+        raise ValueError("resist_sigmoid_head conflicts with resist_head_type")
+    return head_type
 
 
 class _GraphBuffersMixin(nn.Module):
@@ -71,6 +175,19 @@ class _GraphBuffersMixin(nn.Module):
         bsz, h, w = A_full.shape
         return A_full.reshape(bsz, h * w)[:, self.grid_flat_idx]
 
+    def _init_resist_head(self, head_type: Optional[str], legacy: bool, d_g: int = 0) -> None:
+        self.resist_head_type = resolve_resist_head_type(head_type, legacy)
+        self.resist_head: Optional[nn.Module] = None
+        if self.resist_head_type == "legacy_sigmoid":
+            self.resist_head = ResistSigmoidHead()
+        elif self.resist_head_type == "anchored_sigmoid":
+            self.resist_head = ResistAnchoredSigmoidHead()
+        elif self.resist_head_type in ("circular_cnn", "circular_cnn_film"):
+            film = self.resist_head_type == "circular_cnn_film"
+            if film and not d_g:
+                raise ValueError("circular_cnn_film requires global context")
+            self.resist_head = CircularResistHead(use_film=film, d_g=d_g)
+
 
 class StaticSOCSBaseline(_GraphBuffersMixin):
     """B0: Mandatory W5 fixed-optics mask-independent static modes b_r(k) + Alt 4 SOCS-FFT."""
@@ -81,6 +198,7 @@ class StaticSOCSBaseline(_GraphBuffersMixin):
         rank: int = 12,
         pad_factor: int = 2,
         resist_sigmoid_head: bool = False,
+        resist_head_type: Optional[str] = None,
     ) -> None:
         super().__init__()
         self._register_graph_buffers(graph)
@@ -90,7 +208,7 @@ class StaticSOCSBaseline(_GraphBuffersMixin):
         self.b_real = nn.Parameter(torch.randn(self.num_nodes, self.rank) * init_std)
         self.b_imag = nn.Parameter(torch.randn(self.num_nodes, self.rank) * init_std)
         self.renderer = SOCSFFTRenderer(graph.grid_size, graph.coords_yx, pad_factor=pad_factor)
-        self.resist_head = ResistSigmoidHead() if resist_sigmoid_head else None
+        self._init_resist_head(resist_head_type, resist_sigmoid_head)
 
     def predict_modes_from_spectrum(self, A_full: torch.Tensor) -> torch.Tensor:
         bsz = A_full.shape[0]
@@ -117,7 +235,7 @@ class StaticSOCSBaseline(_GraphBuffersMixin):
 
 
 class FDGNNModel(_GraphBuffersMixin):
-    """C2 (Alt 1 + Shift-Invariant L0/G1/G2 + Alt 4 SOCS-FFT) Candidate Model.
+    """C2 (Alt 1 + invariant global context + Alt 4 SOCS-FFT) candidate model.
 
     Guarantees:
     - Exact 0*Delta mode shift-invariance: b(k; T_Delta M) == b(k; M)
@@ -142,15 +260,17 @@ class FDGNNModel(_GraphBuffersMixin):
         eps: float = 1e-8,
         softmod_tau: float = 1.0,
         resist_sigmoid_head: bool = False,
+        resist_head_type: Optional[str] = None,
+        input_fft_fp64: Optional[bool] = None,
     ) -> None:
         super().__init__()
         gc = global_context.lower()
         if gc == "none":
             gc = "l0"
-        if gc not in ("l0", "g1", "g2"):
-            raise ValueError(
-                f"global_context must be 'l0', 'none', 'g1', or 'g2', got {global_context!r}"
-            )
+        if gc not in ("l0", "g0", "g1", "g2", "g2_film"):
+            raise ValueError(f"Unknown global_context: {global_context!r}")
+        if gc != "l0" and d_g < 1:
+            raise ValueError("Global context requires d_g > 0")
 
         self._register_graph_buffers(graph)
         self.rank = int(rank)
@@ -160,6 +280,12 @@ class FDGNNModel(_GraphBuffersMixin):
         self.d_q = int(d_q)
         self.d_g = int(d_g)
         self.global_context = gc
+        # Individual near-zero coefficients enter local and pair logarithms.
+        # Avoid amplifying FP32 FFT roundoff before either stream sees them.
+        new_path = gc in ("g0", "g2_film") or resist_head_type in (
+            "anchored_sigmoid", "circular_cnn", "circular_cnn_film",
+        )
+        self.input_fft_fp64 = new_path if input_fft_fp64 is None else input_fft_fp64
         self.use_equivariant_stream = bool(use_equivariant_stream)
         self.pad_factor = int(pad_factor)
         self.eps = float(eps)
@@ -189,23 +315,26 @@ class FDGNNModel(_GraphBuffersMixin):
                     eps=eps,
                     softmod_tau=softmod_tau,
                     use_equivariant_stream=use_equivariant_stream,
+                    film_dim=d_g if gc == "g2_film" else 0,
                 )
                 for _ in range(self.num_layers)
             ]
         )
 
         local_head_dim = d_inv + (2 * d_eq if self.use_equivariant_stream else 0)
-        if gc == "g1":
-            self.global_encoder: Optional[nn.Module] = ShiftInvariantG1Encoder(
-                in_dim=local_head_dim, d_g=d_g
-            )
-            mode_in_dim = local_head_dim + d_g
+        self.global_encoder: Optional[nn.Module] = None
+        self.mode_film: Optional[nn.Module] = None
+        if gc == "g0":
+            self.global_encoder = ConstantG0Encoder(d_g)
+        elif gc == "g1":
+            self.global_encoder = ShiftInvariantG1Encoder(in_dim=local_head_dim, d_g=d_g)
         elif gc == "g2":
             self.global_encoder = ShiftInvariantG2Encoder(d_g=d_g, eps=eps)
-            mode_in_dim = local_head_dim + d_g
-        else:
-            self.global_encoder = None
-            mode_in_dim = local_head_dim
+        elif gc == "g2_film":
+            self.global_encoder = ShiftInvariantMultiBandG2Encoder(d_g=d_g, k_cut=graph.k_cut, eps=eps)
+            # Predict four coefficients per local channel for both gamma and beta.
+            self.mode_film = ZeroInitLinear(d_g, 4 * 2 * local_head_dim)
+        mode_in_dim = local_head_dim + (d_g if self.global_encoder is not None else 0)
 
         # Shared-weight Mode Head G_theta -> 2R real channels interpreted as R complex modes
         self.mode_head = nn.Sequential(
@@ -220,18 +349,26 @@ class FDGNNModel(_GraphBuffersMixin):
             self.mode_head[-1].bias.zero_()
 
         self.renderer = SOCSFFTRenderer(graph.grid_size, graph.coords_yx, pad_factor=pad_factor)
-        self.resist_head = ResistSigmoidHead() if resist_sigmoid_head else None
+        self._init_resist_head(resist_head_type, resist_sigmoid_head, d_g if gc != "l0" else 0)
 
     def _encode_modes_from_spectrum(
         self,
         A_full: torch.Tensor,
         return_aux: bool = False,
+        context_override: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
         with disable_autocast(A_full.device):
             A_full = A_full.to(_promote_complex_dtype(self.mlp_init[0].weight.dtype))
             A_active = self._extract_active(A_full)  # (B, N) complex
             bsz, num_nodes = A_active.shape
             real_dtype = A_active.real.dtype
+            g_m = context_override
+            if g_m is not None:
+                if self.global_encoder is None or g_m.shape != (bsz, self.d_g) or g_m.is_complex():
+                    raise ValueError("Invalid descriptor override")
+                g_m = g_m.to(device=A_full.device, dtype=real_dtype)
+            elif self.global_encoder is not None and self.global_context != "g1":
+                g_m = self.global_encoder(A_full)
 
             # Step 1: Dual-stream initialization
             a_abs = safe_complex_abs(A_active)  # (B, N)
@@ -274,6 +411,7 @@ class FDGNNModel(_GraphBuffersMixin):
                     delta=self.delta,
                     num_diff_nodes=self.num_diff_nodes,
                     return_tau=return_aux,
+                    g_m=g_m if self.global_context == "g2_film" else None,
                 )
                 if return_aux and tau_kl is not None:
                     tau_list.append(tau_kl)
@@ -287,49 +425,71 @@ class FDGNNModel(_GraphBuffersMixin):
                 u_k = None
                 local_feat = h_inv
 
-            # Per-mask global context side-channel (L0 / G1 / G2)
-            if self.global_context == "g1":
+            # Only G1 depends on the completed local message passing.
+            if self.global_context == "g1" and g_m is None:
                 assert isinstance(self.global_encoder, ShiftInvariantG1Encoder)
                 g_m = self.global_encoder(local_feat, self.node_deg)  # (B, d_g)
-            elif self.global_context == "g2":
-                assert isinstance(self.global_encoder, ShiftInvariantG2Encoder)
-                g_m = self.global_encoder(A_full)  # (B, d_g)
-            else:
-                g_m = None
             b = self._modes_from_features(local_feat, g_m)
 
-        aux: Dict[str, Any] = {}
+        aux: Dict[str, Any] = {"g_m": g_m}
         if return_aux:
-            aux = {
+            aux.update({
                 "tau_per_layer": tau_list,
                 "h_inv": h_inv,
                 "u_k": u_k,
-                "g_m": g_m,
-            }
+                "A_full": A_full,
+                "A_active": A_active,
+            })
         return b, A_active, aux
 
     def _modes_from_features(self, local_feat: torch.Tensor, g_m: Optional[torch.Tensor]) -> torch.Tensor:
         with disable_autocast(local_feat.device):
             head_in = local_feat
             if g_m is not None:
+                if self.mode_film is not None:
+                    # The coefficients depend on g_M, so the effect of a donor
+                    # swap can vary with both frequency and orientation.
+                    k = self.k_norm.to(local_feat)
+                    basis = torch.cat([torch.ones_like(k[:, :1]), k, k.norm(dim=1, keepdim=True)], dim=1)
+                    coefficients = self.mode_film(g_m).reshape(len(g_m), 4, -1)
+                    gamma, beta = (basis @ coefficients).chunk(2, dim=-1)
+                    local_feat = (1.0 + gamma) * local_feat + beta
+                # Keep the G2 concatenation path active even at FiLM step zero.
                 descriptor = g_m.unsqueeze(1).expand(-1, local_feat.shape[1], -1)
                 head_in = torch.cat([local_feat, descriptor], dim=-1)
             modes_ri = self.mode_head(head_in)
             return torch.complex(modes_ri[..., : self.rank], modes_ri[..., self.rank :])
 
-    def render_with_shuffled_context(self, aux: Dict[str, Any]) -> torch.Tensor:
-        """Diagnostic only. Rotate g_M by one while holding all local features and A fixed."""
+    def _readout(self, b: torch.Tensor, A_active: torch.Tensor, g_m: Optional[torch.Tensor]) -> torch.Tensor:
+        intensity = self.renderer(b, A_active)
+        if isinstance(self.resist_head, CircularResistHead):
+            return self.resist_head(intensity, g_m)
+        return self.resist_head(intensity) if self.resist_head is not None else intensity
+
+    def render_with_shuffled_context(
+        self, aux: Dict[str, Any], shuffled_g_m: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Replay all context-dependent stages on the recipient's original spectrum.
+
+        Omit the donor tensor for the legacy EXP-0004 within-batch rotation.
+        Explicit external donors also support singleton recipient batches.
+        """
         g_m = aux["g_m"]
-        if g_m is None or g_m.shape[0] < 2:
-            raise ValueError("Context shuffle requires G1/G2 and at least two masks")
+        if g_m is None or (shuffled_g_m is None and len(g_m) < 2):
+            raise ValueError("Context shuffle requires global context and a donor")
+        donor = g_m.roll(1, dims=0) if shuffled_g_m is None else shuffled_g_m
+        if donor.shape != g_m.shape or donor.is_complex():
+            raise ValueError("Donor descriptor shape or dtype mismatch")
+        donor = donor.to(g_m)
         with disable_autocast(g_m.device):
+            if self.global_context == "g2_film":
+                modes, active, _ = self._encode_modes_from_spectrum(aux["A_full"], context_override=donor)
+                return self._readout(modes, active, donor)
             local_feat = aux["h_inv"]
             u_k = aux["u_k"]
             if u_k is not None:
                 local_feat = torch.cat([local_feat, u_k.real, u_k.imag], dim=-1)
-            modes = self._modes_from_features(local_feat, g_m.roll(1, dims=0))
-            intensity = self.renderer(modes, aux["A_active"])
-            return self.resist_head(intensity) if self.resist_head is not None else intensity
+            return self._readout(self._modes_from_features(local_feat, donor), aux["A_active"], donor)
 
     def predict_modes_from_spectrum(
         self, A_full: torch.Tensor, return_aux: bool = False
@@ -342,26 +502,29 @@ class FDGNNModel(_GraphBuffersMixin):
     def predict_modes(
         self, mask: torch.Tensor, return_aux: bool = False
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
-        A_full = mask_to_spectrum(mask)
+        A_full = self.mask_spectrum(mask)
         return self.predict_modes_from_spectrum(A_full, return_aux=return_aux)
+
+    def mask_spectrum(self, mask: torch.Tensor) -> torch.Tensor:
+        if not self.input_fft_fp64:
+            return mask_to_spectrum(mask)
+        x = mask.to(torch.complex128 if mask.is_complex() else torch.float64)
+        return mask_to_spectrum(x).to(_promote_complex_dtype(self.mlp_init[0].weight.dtype))
 
     def forward_from_spectrum(
         self, A_full: torch.Tensor, return_aux: bool = False
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
         b, A_active, aux = self._encode_modes_from_spectrum(A_full, return_aux=return_aux)
-        intensity = self.renderer(b, A_active)
-        if self.resist_head is not None:
-            intensity = self.resist_head(intensity)
+        intensity = self._readout(b, A_active, aux["g_m"])
         if return_aux:
             aux["modes"] = b
-            aux["A_active"] = A_active
             return intensity, aux
         return intensity
 
     def forward(
         self, mask: torch.Tensor, return_aux: bool = False
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
-        A_full = mask_to_spectrum(mask)
+        A_full = self.mask_spectrum(mask)
         return self.forward_from_spectrum(A_full, return_aux=return_aux)
 
 
@@ -376,6 +539,7 @@ class NaiveAttnMaxFDGNN(_GraphBuffersMixin):
         d_hidden: int = 64,
         pad_factor: int = 2,
         resist_sigmoid_head: bool = False,
+        resist_head_type: Optional[str] = None,
     ) -> None:
         super().__init__()
         self._register_graph_buffers(graph)
@@ -402,7 +566,7 @@ class NaiveAttnMaxFDGNN(_GraphBuffersMixin):
             self.mode_head[-1].bias.zero_()
 
         self.renderer = SOCSFFTRenderer(graph.grid_size, graph.coords_yx, pad_factor=pad_factor)
-        self.resist_head = ResistSigmoidHead() if resist_sigmoid_head else None
+        self._init_resist_head(resist_head_type, resist_sigmoid_head)
 
     def _encode_modes_from_spectrum(self, A_full: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         with disable_autocast(A_full.device):
@@ -471,11 +635,12 @@ DIRECT_CNN_ACTIVATIONS = ("softplus", "sigmoid")
 def resolve_model_config(
     model_name: str, config: Dict[str, Any], *,
     resist_sigmoid_head: Optional[bool] = None, direct_cnn_activation: Optional[str] = None,
+    resist_head_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resolve CLI overrides and migrate the legacy shared YAML/checkpoint flag."""
     cfg = dict(config)
     if model_name == "direct_cnn":
-        if resist_sigmoid_head is not None:
+        if resist_sigmoid_head is not None or resist_head_type is not None or cfg.get("resist_head_type") not in (None, "none"):
             raise ValueError("SOCS head flags do not apply to direct_cnn. Use --direct-cnn-activation.")
         activation = direct_cnn_activation if direct_cnn_activation is not None else cfg.get("direct_cnn_activation")
         if activation is None:
@@ -487,8 +652,17 @@ def resolve_model_config(
         if direct_cnn_activation is not None:
             raise ValueError("--direct-cnn-activation requires --model direct_cnn")
         cfg.pop("direct_cnn_activation", None)
-        if resist_sigmoid_head is not None:
+        if resist_sigmoid_head is not None and resist_head_type is not None:
+            raise ValueError("Use only one of --resist-head-type and the legacy sigmoid flags")
+        if resist_head_type is not None:
+            cfg["resist_head_type"] = resolve_resist_head_type(resist_head_type)
+            cfg["resist_sigmoid_head"] = resist_head_type == "legacy_sigmoid"
+        elif resist_sigmoid_head is not None:
+            cfg.pop("resist_head_type", None)
             cfg["resist_sigmoid_head"] = resist_sigmoid_head
+        elif cfg.get("resist_head_type") is not None:
+            head = resolve_resist_head_type(cfg["resist_head_type"], cfg.get("resist_sigmoid_head", False))
+            cfg["resist_sigmoid_head"] = head == "legacy_sigmoid"
     return cfg
 
 
@@ -555,10 +729,7 @@ def build_model(
     graph: PupilFrequencyGraph,
     cfg: Optional[Dict[str, Any]] = None,
 ) -> nn.Module:
-    """Construct any EXP-0004 model by canonical key.
-
-    Supported keys: b0, b2, c2_l0, c2_g1, c2_g2, direct_cnn.
-    """
+    """Construct a model by its canonical EXP-0004 or EXP-0005 key."""
     m = model_name.lower().strip()
     mcfg = resolve_model_config(m, (cfg or {}).get("model", cfg or {}))
 
@@ -573,6 +744,7 @@ def build_model(
     softmod_tau = float(mcfg.get("softmod_tau", 1.0))
     use_equivariant_stream = bool(mcfg.get("use_equivariant_stream", True))
     resist_sigmoid_head = bool(mcfg.get("resist_sigmoid_head", False))
+    resist_head_type = mcfg.get("resist_head_type")
     b2_hidden = int(mcfg.get("b2_hidden", d_inv))
     cnn_channels = int(mcfg.get("cnn_channels", 40))
 
@@ -582,6 +754,7 @@ def build_model(
             rank=rank,
             pad_factor=pad_factor,
             resist_sigmoid_head=resist_sigmoid_head,
+            resist_head_type=resist_head_type,
         )
     if m == "b2":
         return NaiveAttnMaxFDGNN(
@@ -591,9 +764,10 @@ def build_model(
             d_hidden=b2_hidden,
             pad_factor=pad_factor,
             resist_sigmoid_head=resist_sigmoid_head,
+            resist_head_type=resist_head_type,
         )
-    if m in ("c2_l0", "c2_g1", "c2_g2"):
-        gc = m.split("_")[1]
+    if m in MODEL_NAMES and m.startswith("c2_"):
+        gc = m.split("_", 1)[1]
         return FDGNNModel(
             graph=graph,
             rank=rank,
@@ -608,13 +782,12 @@ def build_model(
             eps=eps,
             softmod_tau=softmod_tau,
             resist_sigmoid_head=resist_sigmoid_head,
+            resist_head_type=resist_head_type,
+            input_fft_fp64=mcfg.get("input_fft_fp64"),
         )
     if m == "direct_cnn":
         return DirectCNNBaseline(
             base_channels=cnn_channels,
             direct_cnn_activation=mcfg["direct_cnn_activation"],
         )
-    raise ValueError(
-        f"Unknown model_name {model_name!r}; expected one of "
-        "('b0', 'b2', 'c2_l0', 'c2_g1', 'c2_g2', 'direct_cnn')."
-    )
+    raise ValueError(f"Unknown model_name {model_name!r}, expected one of {MODEL_NAMES}")

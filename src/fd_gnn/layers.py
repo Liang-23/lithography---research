@@ -121,6 +121,15 @@ class ComplexLinearNoBias(nn.Module):
             return torch.complex(out_r, out_i)
 
 
+class ZeroInitLinear(nn.Linear):
+    """Identity FiLM at step zero, without consuming the base model's RNG stream."""
+
+    def reset_parameters(self) -> None:
+        nn.init.zeros_(self.weight)
+        if self.bias is not None:
+            nn.init.zeros_(self.bias)
+
+
 class Alt1DualStreamLayer(nn.Module):
     """Single round of Alt 1 Dual-Stream Equivariant MPNN + Bidirectional D_q Trispectrum."""
 
@@ -132,6 +141,7 @@ class Alt1DualStreamLayer(nn.Module):
         eps: float = 1e-8,
         softmod_tau: float = 1.0,
         use_equivariant_stream: bool = True,
+        film_dim: int = 0,
     ) -> None:
         super().__init__()
         if softmod_tau <= 0.0:
@@ -202,6 +212,10 @@ class Alt1DualStreamLayer(nn.Module):
             # Slightly negative initial gate bias keeps initial complex updates gentle
             nn.init.constant_(self.mlp_gate[-1].bias, -1.0)
 
+        # gamma_inv, beta_inv and (only when present) a real gamma_eq.
+        film_width = 2 * d_inv + (d_eq if self.use_equivariant_stream else 0)
+        self.film = ZeroInitLinear(film_dim, film_width) if film_dim else None
+
     def forward(
         self,
         h_inv: torch.Tensor,
@@ -218,6 +232,7 @@ class Alt1DualStreamLayer(nn.Module):
         delta: float,
         num_diff_nodes: int,
         return_tau: bool = False,
+        g_m: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Execute one full Alt 1 Dual-Stream + D_q 4-point trispectrum round."""
         with disable_autocast(h_inv.device):
@@ -338,6 +353,16 @@ class Alt1DualStreamLayer(nn.Module):
                 m_eq_abs = safe_complex_abs(m_eq)  # (B, N, 3*d_eq)
                 gate = torch.sigmoid(self.mlp_gate(torch.cat([h_inv_next, m_eq_abs], dim=-1)))
                 z_eq_next = z_eq + gate * self.w_complex(m_eq)
+
+            if self.film is not None:
+                if g_m is None or g_m.shape != (bsz, self.film.in_features) or g_m.is_complex():
+                    raise ValueError("Layer FiLM requires one real descriptor per mask")
+                modulation = self.film(g_m.to(real_dtype)).unsqueeze(1)
+                gamma, beta = modulation[..., :2 * self.d_inv].chunk(2, dim=-1)
+                h_inv_next = (1.0 + gamma) * h_inv_next + beta
+                if self.use_equivariant_stream:
+                    # Never add an invariant offset to a phase-carrying stream.
+                    z_eq_next = (1.0 + modulation[..., 2 * self.d_inv:]) * z_eq_next
 
             if return_tau:
                 return h_inv_next, z_eq_next, tau_kl
