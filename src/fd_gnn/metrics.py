@@ -168,26 +168,14 @@ def edge_contour_error(
     }
 
 
-def diff_freq_error(
-    pred: torch.Tensor,
-    target: torch.Tensor,
-    max_q: Optional[int] = None,
-    eps: float = 1e-12,
-) -> Dict[str, Any]:
-    """Compute difference-frequency spectral error E(q) between pred and target intensities."""
+def _spectral_error(
+    pred: torch.Tensor, target: torch.Tensor, eps: float,
+) -> Tuple[torch.Tensor, float]:
+    """Share the exact FFT and per-image reduction between validation and reporting."""
     p, t = (x.float() for x in _image_pair(pred, target))
     p_hat = spectrum_from_intensity(p)
     t_hat = spectrum_from_intensity(t)
-    diff = p_hat - t_hat  # (B, H, W) complex
-
-    h, w = p.shape[-2], p.shape[-1]
-    dev = p.device
-    qy = torch.arange(h, device=dev) - (h // 2)
-    qx = torch.arange(w, device=dev) - (w // 2)
-    qyy, qxx = torch.meshgrid(qy, qx, indexing="ij")
-    q_rad = torch.sqrt(qyy.float().square() + qxx.float().square())
-
-    diff_mag = diff.abs()  # (B, H, W)
+    diff_mag = (p_hat - t_hat).abs()
     rel_l2 = float(
         (
             torch.sqrt(diff_mag.square().sum(dim=(-2, -1)))
@@ -196,6 +184,28 @@ def diff_freq_error(
         .mean()
         .item()
     )
+    return diff_mag, rel_l2
+
+
+def spectral_rel_l2(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-12) -> float:
+    """Mean relative spectral L2 without radial bins or per-band scalar transfers."""
+    return _spectral_error(pred, target, eps)[1]
+
+
+def diff_freq_error(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    max_q: Optional[int] = None,
+    eps: float = 1e-12,
+) -> Dict[str, Any]:
+    """Compute difference-frequency spectral error E(q) between pred and target intensities."""
+    diff_mag, rel_l2 = _spectral_error(pred, target, eps)
+    h, w = diff_mag.shape[-2:]
+    dev = diff_mag.device
+    qy = torch.arange(h, device=dev) - (h // 2)
+    qx = torch.arange(w, device=dev) - (w // 2)
+    qyy, qxx = torch.meshgrid(qy, qx, indexing="ij")
+    q_rad = torch.sqrt(qyy.float().square() + qxx.float().square())
 
     q_cap = int(max_q) if max_q is not None else min(h, w) // 4
     low_mask = q_rad <= max(q_cap / 3.0, 2.0)
@@ -221,6 +231,9 @@ def diff_freq_error(
         "high_q_mae": _band_err(high_mask),
         "radial_eq": radial_profile,
     }
+
+
+spectral_error_metrics = diff_freq_error
 
 
 def _require_finite(x: torch.Tensor, label: str) -> None:

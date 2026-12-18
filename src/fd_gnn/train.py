@@ -30,11 +30,10 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, RandomSampler
 
-from .dataset import MetalSetDataset
+from .dataset import MetalSetDataset, build_ram_cache
 from .fft_ops import mask_to_spectrum
 from .graph_builder import PupilFrequencyGraph
 from .metrics import (
-    diff_freq_error,
     edge_contour_error,
     global_phase_invariance_error,
     mse,
@@ -42,6 +41,7 @@ from .metrics import (
     physical_validity_diagnostics,
     require_same_shape,
     shift_equivariance_error,
+    spectral_rel_l2,
     ssim,
     validate_batch,
 )
@@ -268,8 +268,7 @@ def evaluate_epoch(
         ec = edge_contour_error(preds, targets)
         total_sobel += ec["sobel_grad_l1"] * bsz
         total_contour_err += ec["contour_err"] * bsz
-        df = diff_freq_error(preds, targets)
-        total_spec_l2 += df["spectral_rel_l2"] * bsz
+        total_spec_l2 += spectral_rel_l2(preds, targets) * bsz
         pv = physical_validity_diagnostics(preds)
         min_intensity = min(min_intensity, pv["min_intensity"])
         neg_pixels += int((preds < 0.0).sum().item())
@@ -403,6 +402,13 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             max_samples=max_val or 2,
         )
 
+    cache_resized_in_ram = getattr(args, "cache_resized_in_ram", False)
+    cache_build_sec = cache_mb = 0.0
+    if cache_resized_in_ram:
+        build_ram_cache((train_ds, val_ds), getattr(args, "max_cache_mb", 1024.0))
+        cache_build_sec = train_ds.cache_build_sec + val_ds.cache_build_sec
+        cache_mb = (train_ds.cache_bytes + val_ds.cache_bytes) / 2**20
+        num_workers = 0  # Keep both caches in the training process.
     train_loader, val_loader = _data_loaders(train_ds, val_ds, batch_size, num_workers, device, seed)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
@@ -530,6 +536,10 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "evaluation_precision": "fp32",
         "seed": seed,
         "smoke_test": args.smoke_test,
+        "cache_resized_in_ram": cache_resized_in_ram,
+        "cache_build_sec": cache_build_sec,
+        "cache_mb": cache_mb,
+        "effective_num_workers": num_workers,
         "epochs_completed": len(history),
         "early_stop_enabled": stopping.enabled,
         "early_stop_patience": stopping.patience,
@@ -574,6 +584,14 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="auto", help="Device: auto, cpu, cuda, cuda:0.")
     p.add_argument("--amp", action="store_true", help="Enable CUDA AMP (complex/FFT remain fp32-safe).")
     p.add_argument("--num-workers", type=int, default=None, help="Override DataLoader workers.")
+    p.add_argument(
+        "--cache-resized-in-ram", action="store_true",
+        help="Cache resized train/val pairs in RAM and use zero DataLoader workers.",
+    )
+    p.add_argument(
+        "--max-cache-mb", type=float, default=1024.0,
+        help="Combined train/val cache limit in MiB (default: 1024).",
+    )
     p.add_argument("--target-channel", type=str, default=None, choices=["litho", "resist", "printed"])
     p.add_argument("--direct-cnn-activation", choices=DIRECT_CNN_ACTIVATIONS, help="Spatial DirectCNN output activation.")
     p.add_argument(

@@ -8,9 +8,11 @@ Zero hardcoded machine paths; works identically on Windows, Linux, and Colab.
 from __future__ import annotations
 
 import csv
+import math
 import random
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -60,6 +62,8 @@ class MetalSetDataset(Dataset):
         random_shift: If True, apply identical random integer circular shift torch.roll
             to both mask and target.
         max_samples: Optional cap on number of samples (for smoke tests / debugging).
+        cache_in_ram: Decode and resize once, before any random shifts.
+        max_cache_mb: Limit for the cached float32 pairs in MiB.
     """
 
     def __init__(
@@ -72,6 +76,8 @@ class MetalSetDataset(Dataset):
         random_shift: bool = False,
         max_samples: Optional[int] = None,
         *,
+        cache_in_ram: bool = False,
+        max_cache_mb: float = 1024.0,
         _records: Optional[List[Dict[str, str]]] = None,
     ) -> None:
         super().__init__()
@@ -119,6 +125,22 @@ class MetalSetDataset(Dataset):
         if len(records) == 0:
             raise ValueError("MetalSetDataset initialized with zero samples.")
         self.records: List[Dict[str, str]] = records
+        self._cache: Optional[torch.Tensor] = None
+        self.cache_build_sec = 0.0
+        if cache_in_ram:
+            build_ram_cache((self,), max_cache_mb)
+
+    @property
+    def cache_enabled(self) -> bool:
+        return self._cache is not None
+
+    @property
+    def cache_samples(self) -> int:
+        return len(self._cache) if self._cache is not None else 0
+
+    @property
+    def cache_bytes(self) -> int:
+        return self._cache.nbytes if self._cache is not None else 0
 
     @classmethod
     def from_directory(
@@ -129,6 +151,9 @@ class MetalSetDataset(Dataset):
         resize_mode: str = "area",
         random_shift: bool = False,
         max_samples: Optional[int] = None,
+        *,
+        cache_in_ram: bool = False,
+        max_cache_mb: float = 1024.0,
     ) -> "MetalSetDataset":
         """Direct directory fallback matching pixelILT/<stem>.png and <target_channel>/<stem>.png."""
         root = Path(data_root)
@@ -161,20 +186,37 @@ class MetalSetDataset(Dataset):
             resize_mode=resize_mode,
             random_shift=random_shift,
             max_samples=max_samples,
+            cache_in_ram=cache_in_ram,
+            max_cache_mb=max_cache_mb,
             _records=records,
         )
 
     def __len__(self) -> int:
         return len(self.records)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, str]:
-        row = self.records[idx]
-        stem = row["stem"]
+    def _load_pair(self, row: Dict[str, str]) -> Tuple[torch.Tensor, torch.Tensor]:
         mask_path = self.data_root / Path(row["mask_relpath"])
         target_path = self.data_root / Path(row[self.target_col])
 
         mask = _resize_2d(_load_grayscale_png(mask_path), self.image_size, mode=self.resize_mode)
         target = _resize_2d(_load_grayscale_png(target_path), self.image_size, mode=self.resize_mode)
+        return mask, target
+
+    def _build_cache(self) -> None:
+        start = time.perf_counter()
+        # Fill one allocation directly so building the cache never stacks a second copy.
+        pairs = torch.empty((len(self), 2, *self.image_size), dtype=torch.float32, device="cpu")
+        for i, row in enumerate(self.records):
+            pairs[i, 0], pairs[i, 1] = self._load_pair(row)
+        self._cache = pairs
+        self.cache_build_sec = time.perf_counter() - start
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, str]:
+        row = self.records[idx]
+        if self._cache is None:
+            mask, target = self._load_pair(row)
+        else:
+            mask, target = self._cache[idx].clone().unbind(0)
 
         if self.random_shift:
             h, w = self.image_size
@@ -183,4 +225,24 @@ class MetalSetDataset(Dataset):
             mask = torch.roll(mask, shifts=(dy, dx), dims=(-2, -1))
             target = torch.roll(target, shifts=(dy, dx), dims=(-2, -1))
 
-        return mask, target, stem
+        return mask, target, row["stem"]
+
+
+def build_ram_cache(datasets: Sequence[MetalSetDataset], max_cache_mb: float) -> None:
+    """Check the combined payload of all splits before allocating or decoding any PNG."""
+    if not math.isfinite(max_cache_mb) or max_cache_mb <= 0:
+        raise ValueError("max_cache_mb must be finite and positive")
+    required_bytes = 0
+    for ds in datasets:
+        h, w = ds.image_size
+        if h <= 0 or w <= 0:
+            raise ValueError("Cached image dimensions must be positive")
+        required_bytes += len(ds) * 2 * h * w * torch.float32.itemsize
+    if required_bytes > max_cache_mb * 2**20:
+        raise ValueError(
+            f"Resized RAM cache needs {required_bytes / 2**20:g} MiB, "
+            f"exceeding max_cache_mb={max_cache_mb:g} MiB"
+        )
+    for ds in datasets:
+        if not ds.cache_enabled:
+            ds._build_cache()

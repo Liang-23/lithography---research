@@ -33,7 +33,7 @@ for directory in (REPO_ROOT, SRC_DIR):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
-from fd_gnn import evaluate, layers, metrics, run_metadata as metadata, train
+from fd_gnn import dataset, evaluate, layers, metrics, run_metadata as metadata, train
 from fd_gnn.dataset import MetalSetDataset
 from fd_gnn.fft_ops import (
     SOCSFFTRenderer,
@@ -787,7 +787,8 @@ def test_12_colab_notebook_structure() -> None:
         ("drive.mount", "/content/drive/MyDrive/litho_exp0004/metalset_pilot_1400.tar", "/content/MetalSet",
          "/content/drive/MyDrive/litho_exp0004/outputs", "extract_pilot", "is_dir()", "colab_env_meta.json"),
         ("tests/test_fd_gnn_physics.py", "METALSET_ROOT", "returncode", "raise"),
-        ("INCLUDE_C2_G1 = False", "FORCE_RERUN = False", "fd_gnn.train", "fd_gnn.evaluate", "Plan.md"),
+        ("INCLUDE_C2_G1 = False", "FORCE_RERUN = False", "CACHE_RESIZED_IN_RAM = True",
+         "fd_gnn.train", "fd_gnn.evaluate", "Plan.md"),
         ("exp0004_w5_resist_probe.yaml", "--no-resist-sigmoid-head", "--resist-sigmoid-head", "direct_cnn"),
         ("gate1_reports", "gate2_reports", "exp0004_colab_summary.json"),
     ]
@@ -918,6 +919,7 @@ def test_13_colab_gate_control_and_summary() -> None:
         ]
         assert len({a.out_json for a in commands[1::2]}) == 10
         for tr, ev in zip(commands[::2], commands[1::2]):
+            assert tr.cache_resized_in_ram and not hasattr(ev, "cache_resized_in_ram")
             assert tr.model == ev.model and tr.config == ev.config and tr.data_root == ev.data_root
             assert tr.resist_sigmoid_head == ev.resist_sigmoid_head and ev.split == "test"
             assert tr.direct_cnn_activation == ev.direct_cnn_activation
@@ -942,8 +944,10 @@ def test_13_colab_gate_control_and_summary() -> None:
         exec(gate1.replace("INCLUDE_C2_G1 = False", "INCLUDE_C2_G1 = True"), ns)
         assert len(commands) == 22 and commands[-1].model == "c2_g1"
         ns["FORCE_RERUN"] = True
+        ns["CACHE_RESIZED_IN_RAM"] = False
         exec(gate2, ns)
         assert len(commands) == 32
+        assert all(not tr.cache_resized_in_ram for tr in commands[22::2])
         # A failed repeat must invalidate the previous success flag and block a partial export.
         shell.run.side_effect = [None, None, RuntimeError("interrupted run")]
         with TestCase().assertRaisesRegex(RuntimeError, "interrupted run"):
@@ -1233,7 +1237,7 @@ def test_19_ssim_low_variance() -> None:
 def test_20_no_sample_broadcast() -> None:
     batch = torch.ones(2, 16, 16)
     stems = ["a", "b"]
-    for metric in (mse, nmse, ssim, edge_contour_error, diff_freq_error, evaluate._per_sample):
+    for metric in (mse, nmse, ssim, edge_contour_error, diff_freq_error, metrics.spectral_rel_l2, evaluate._per_sample):
         for bad in (batch[:1], batch[:, :1], batch[:, :, :1], batch.unsqueeze(1)):
             with TestCase().assertRaisesRegex(ValueError, "shape"):
                 metric(bad, batch)
@@ -1443,6 +1447,122 @@ def test_24_selection_precision() -> None:
         assert saved["model_cfg"]["resist_sigmoid_head"] is False
 
 
+def test_25_ram_cache_equivalence() -> None:
+    """Decode each pair once. Neither shifts nor caller mutations may persist."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, manifests, _ = _synthetic_pilot(Path(tmp))
+        for mode, channel in (("area", "resist"), ("bilinear", "litho")):
+            opts = dict(manifest_csv=manifests / "pilot_test.csv", data_root=root, random_shift=True,
+                        image_size=(9, 11), resize_mode=mode, target_channel=channel)
+            live = MetalSetDataset(**opts)
+            assert not live.cache_enabled and live.cache_samples == live.cache_bytes == live.cache_build_sec == 0
+            with mock.patch.object(dataset, "_load_grayscale_png", wraps=dataset._load_grayscale_png) as decode, \
+                    mock.patch.object(dataset.random, "randint", side_effect=AssertionError("Shift during build")):
+                cached = MetalSetDataset(**opts, cache_in_ram=True)
+                assert decode.call_count == 2 * len(live)
+            assert cached.cache_enabled and cached.cache_samples == len(live)
+            assert cached.cache_bytes == len(live) * 2 * 9 * 11 * 4 and cached.cache_build_sec > 0
+
+            for i in range(len(live)):
+                live.random_shift = False
+                original = live[i]
+                live.random_shift = True
+                with mock.patch.object(dataset.random, "randint", side_effect=[2, 3]):
+                    shifted = live[i]
+                for before, after in zip(original[:2], shifted[:2]):
+                    assert torch.equal(after, torch.roll(before, (2, 3), (-2, -1)))
+                for shift, (ref_mask, ref_target, ref_stem) in ((False, original), (True, shifted), (False, original)):
+                    cached.random_shift = shift
+                    with mock.patch.object(dataset.random, "randint", side_effect=[2, 3]), \
+                            mock.patch.object(dataset, "_load_grayscale_png", side_effect=AssertionError):
+                        mask, target, stem = cached[i]
+                    assert stem == ref_stem and mask.dtype == target.dtype == torch.float32
+                    assert torch.equal(mask, ref_mask) and torch.equal(target, ref_target)
+                    mask.fill_(-1)
+                    target.fill_(-2)
+
+
+def test_26_ram_cache_limit() -> None:
+    """Enforce both standalone and combined split limits before the first PNG read."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, manifests, config = _synthetic_pilot(Path(tmp))
+        pair_mb = 2 * 16 * 16 * 4 / 2**20
+        one = MetalSetDataset.from_directory(root, image_size=16, max_samples=1,
+                                             cache_in_ram=True, max_cache_mb=pair_mb)
+        assert one.cache_samples == 1 and one.cache_bytes == pair_mb * 2**20
+        with mock.patch.object(dataset, "_load_grayscale_png", side_effect=AssertionError):
+            for limit in (2 * pair_mb - 1 / 2**20, 0, -1, float("nan"), float("inf")):
+                with TestCase().assertRaisesRegex(ValueError, "max_cache_mb"):
+                    MetalSetDataset(manifests / "pilot_train.csv", root, image_size=16,
+                                    cache_in_ram=True, max_cache_mb=limit)
+            # The two training samples alone fit, but the validation sample would exceed the cap.
+            args = train.build_argparser().parse_args([
+                "--config", str(config), "--data-root", str(root), "--device", "cpu", "--model", "b0",
+                "--smoke-test", "--output-dir", tmp, "--cache-resized-in-ram", "--max-cache-mb", str(2 * pair_mb),
+            ])
+            with TestCase().assertRaisesRegex(ValueError, "max_cache_mb"):
+                train.train_from_args(args)
+
+
+def test_27_ram_cache_training() -> None:
+    """Compare CPU smoke runs with identical augmentation, sample order and weights."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _, config = _synthetic_pilot(Path(tmp))
+        cfg = load_config(config)
+        cfg["data"].update(image_size=12, train_random_shift=True)
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+        cli = ["--config", str(config), "--data-root", str(root), "--model", "b0", "--device", "cpu",
+               "--smoke-test", "--batch-size", "1", "--seed", "19"]
+        reports = []
+        for enabled in (False, True):
+            out = Path(tmp) / ("cached" if enabled else "live")
+            flags = ["--cache-resized-in-ram", "--num-workers", "2"] if enabled else []
+            args = train.build_argparser().parse_args(cli + ["--output-dir", str(out)] + flags)
+            assert args.max_cache_mb == 1024.0 and args.cache_resized_in_ram is enabled
+            with mock.patch.object(train, "DataLoader", wraps=train.DataLoader) as loaders:
+                train.train_from_args(args)
+            assert [call.kwargs["num_workers"] for call in loaders.call_args_list] == [0, 0]
+            assert all(call.args[0].cache_enabled is enabled for call in loaders.call_args_list)
+            report = json.loads((out / "b0_train_metrics.json").read_text(encoding="utf-8"))
+            assert report["cache_resized_in_ram"] is enabled and report["effective_num_workers"] == 0
+            assert report["cache_mb"] == (3 * 2 * 12 * 12 * 4 / 2**20 if enabled else 0)
+            assert report["cache_build_sec"] == sum(c.args[0].cache_build_sec for c in loaders.call_args_list)
+            assert (report["cache_build_sec"] > 0) is enabled
+            reports.append(report)
+
+        live, cached = reports
+        for key in ("config_sha256", "manifest_sha256", "seed", "best_epoch", "best_val_nmse", "best_val_mse"):
+            assert cached[key] == live[key], key
+        assert len(live["history"]) == len(cached["history"]) == 2
+        for ref, actual in zip(live["history"], cached["history"]):
+            for key in ref.keys() - {"epoch_sec", "val_latency_ms_per_img"}:
+                assert actual[key] == ref[key], key
+        for name in ("b0_best.pt", "b0_last.pt"):
+            a, b = [torch.load(Path(tmp) / folder / name, map_location="cpu", weights_only=True)
+                    for folder in ("live", "cached")]
+            assert a["config"] == b["config"] == cfg and a["provenance"] == b["provenance"]
+            for key, tensor in a["model_state_dict"].items():
+                assert torch.equal(tensor, b["model_state_dict"][key]), key
+
+
+def test_28_spectral_rel_l2() -> None:
+    """Validation consumes the same scalar without constructing a radial grid."""
+    gen = torch.Generator().manual_seed(18)
+    for shape in ((13, 17), (2, 1, 16, 12), (2, 128, 128)):
+        pred = torch.randn(shape, dtype=torch.float64, generator=gen)
+        target = torch.randn(shape, generator=gen)
+        for ref, eps in ((target, 1e-12), (torch.zeros_like(target), 1e-6)):
+            full = metrics.spectral_error_metrics(pred, ref, eps=eps)
+            assert metrics.spectral_rel_l2(pred, ref, eps=eps) == full["spectral_rel_l2"]
+            assert set(full["radial_eq"]) == set(range(min(shape[-2:]) // 4 + 1))
+
+    masks, targets = torch.rand(2, 16, 16, generator=gen), torch.rand(2, 16, 16, generator=gen)
+    expected = diff_freq_error(masks, targets)["spectral_rel_l2"]
+    with mock.patch.object(torch, "meshgrid", side_effect=AssertionError("Unexpected radial grid")):
+        report = train.evaluate_epoch(torch.nn.Identity(), [(masks, targets, ["a", "b"])], torch.device("cpu"))
+    assert report["spectral_rel_l2"] == expected
+
+
 def _run_all() -> int:
     tests: List[Tuple[str, Callable[[], None]]] = [
         ("Test 1: Shift Equivariance (C2 0*Delta/1*Delta & B2 W1 Violation)", test_1_shift_equivariance_c2_and_b2_violation),
@@ -1469,6 +1589,10 @@ def _run_all() -> int:
         ("Test 22: Sampler Isolation, LR, Best & Last Weights", test_22_sampler_and_best_checkpoint),
         ("Test 23: DirectCNN Activation & Checkpoint Compatibility", test_23_direct_activation_compatibility),
         ("Test 24: FP32 Selection & Precision Metadata", test_24_selection_precision),
+        ("Test 25: RAM Cache Exact Reads, Shifts & Isolation", test_25_ram_cache_equivalence),
+        ("Test 26: RAM Cache Preflight & Combined Limit", test_26_ram_cache_limit),
+        ("Test 27: Cached Training Parity & Metadata", test_27_ram_cache_training),
+        ("Test 28: Lightweight Spectral L2 & Full Profile Parity", test_28_spectral_rel_l2),
     ]
     passed = 0
     failed = 0
