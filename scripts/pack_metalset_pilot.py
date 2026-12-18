@@ -13,13 +13,13 @@ Pillow chunk verification and full pixel decoding in either mode.
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import io
 import json
 import re
 import stat
 import struct
+import sys
 import tarfile
 import tempfile
 import zlib
@@ -27,6 +27,16 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+# The standalone packing CLI must also work before installing PyTorch/the package.
+if "fd_gnn.run_metadata" in sys.modules:
+    from fd_gnn.run_metadata import read_manifest
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "fd_gnn"))
+    try:
+        from run_metadata import read_manifest
+    finally:
+        sys.path.pop(0)
 
 
 MANIFEST_DIR = Path(__file__).resolve().parents[1] / "06_Experiments" / "EXP-0004" / "manifests"
@@ -45,15 +55,12 @@ def read_pilot_manifests(manifest_dir: Path = MANIFEST_DIR) -> Tuple[Dict[str, A
     """Return the audited split summary and the exact ordered list of permitted members."""
     names = []
     hashes = {}
+    raw_hashes = {}
     counts = {}
     seen = {"family_id": set(), "stem": set()}
-    audit_path = manifest_dir / "manifest_audit.json"
-    audit = json.loads(audit_path.read_text(encoding="utf-8")) if audit_path.is_file() else None
     for split, expected in SPLIT_SIZES.items():
         path = manifest_dir / f"pilot_{split}.csv"
-        raw = path.read_bytes()
-        hashes[path.name] = hashlib.sha256(raw).hexdigest()
-        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+        rows, raw_hashes[path.name], hashes[path.name] = read_manifest(path)
         counts[split] = len(rows)
         if len(rows) != expected:
             raise ValueError(f"{path.name}: expected {expected} samples, found {len(rows)}")
@@ -74,8 +81,6 @@ def read_pilot_manifests(manifest_dir: Path = MANIFEST_DIR) -> Tuple[Dict[str, A
                 if name != f"{channel}/{stem}.png":
                     raise ValueError(f"{path.name}: unsafe or mismatched {column} for {stem}: {name!r}")
                 names.append(name)
-        if audit is not None and hashes[path.name] != audit["manifests"][path.name]["sha256"]:
-            raise ValueError(f"Frozen manifest SHA-256 mismatch: {path.name}")
     return {
         "experiment_id": "EXP-0004",
         "data_id": "DATA-0001",
@@ -86,6 +91,7 @@ def read_pilot_manifests(manifest_dir: Path = MANIFEST_DIR) -> Tuple[Dict[str, A
         "cross_split_family_overlap": 0,
         "cross_split_stem_overlap": 0,
         "manifest_sha256": hashes,
+        "manifest_raw_sha256": raw_hashes,
     }, names
 
 
@@ -132,13 +138,15 @@ def _add_bytes(archive: tarfile.TarFile, name: str, data: bytes) -> None:
 
 
 def _process(
-    root: Path, manifest_dir: Path, archive: Optional[tarfile.TarFile], verify_decode: bool
+    root: Path, manifest_dir: Path, archive: Optional[tarfile.TarFile], verify_decode: bool,
+    *, verify_payload: bool = False,
 ) -> Dict[str, Any]:
     report, names = read_pilot_manifests(manifest_dir)
     payload = hashlib.sha256()
     size = 0
     dimensions = None
-    check = partial(_checked_png, read_payload=archive is not None, verify_decode=verify_decode)
+    read_payload = archive is not None or verify_payload
+    check = partial(_checked_png, read_payload=read_payload, verify_decode=verify_decode)
     # Bound submitted work as well as worker count on Python versions before 3.14.
     with ThreadPoolExecutor(max_workers=8) as pool:
         for start in range(0, len(names), 64):
@@ -154,7 +162,7 @@ def _process(
                 if archive is not None:
                     _add_bytes(archive, name, raw)
     report.update(total_png_bytes=size, image_size_wh=list(dimensions), verify_decode=verify_decode)
-    if archive is not None or verify_decode:
+    if read_payload or verify_decode:
         report["payload_sha256"] = payload.hexdigest()
     if archive is not None:
         _add_bytes(archive, PACK_MANIFEST, json.dumps(report, indent=2).encode("utf-8"))
@@ -184,6 +192,31 @@ def pack_pilot(
             report = _process(root, manifest_dir, archive, verify_decode)
         staged.replace(destination)
     return report
+
+
+def _check_pack_report(report: dict, expected: dict, manifest_dir: Path) -> None:
+    for key, value in expected.items():
+        if key == "manifest_raw_sha256":
+            # The producer may have a different checkout. Legacy LF packs omit this field.
+            producer = report.get(key, report.get("manifest_sha256"))
+            if not isinstance(producer, dict) or producer.keys() != value.keys():
+                raise ValueError(f"Pilot pack manifest mismatch: {key}")
+            for name, canonical in expected["manifest_sha256"].items():
+                lf = (manifest_dir / name).read_bytes().replace(b"\r\n", b"\n")
+                if producer[name] not in (canonical, hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest()):
+                    raise ValueError(f"Pilot pack manifest mismatch: {key} / {name}")
+        elif report.get(key) != value:
+            raise ValueError(f"Pilot pack manifest mismatch: {key}")
+
+
+def verify_local_pilot(data_root: Path, manifest_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Rehash the actual SSD payload in frozen CSV order, including on a mount reuse."""
+    root = data_root.resolve(strict=True)
+    manifest_dir = manifest_dir or MANIFEST_DIR
+    report = json.loads((root / PACK_MANIFEST).read_text(encoding="utf-8"))
+    local = _process(root, manifest_dir, None, False, verify_payload=True)
+    _check_pack_report(report, {k: v for k, v in local.items() if k != "verify_decode"}, manifest_dir)
+    return local
 
 
 def extract_pilot(archive_path: Path, destination: Path, manifest_dir: Path = MANIFEST_DIR) -> Dict[str, Any]:
@@ -218,9 +251,7 @@ def extract_pilot(archive_path: Path, destination: Path, manifest_dir: Path = MA
         report = json.loads((staged / PACK_MANIFEST).read_text(encoding="utf-8"))
         expected["total_png_bytes"] = size
         expected["payload_sha256"] = hashlib.sha256(b"".join(digests[name] for name in names)).hexdigest()
-        for key, value in expected.items():
-            if report.get(key) != value:
-                raise ValueError(f"Pilot pack manifest mismatch: {key}")
+        _check_pack_report(report, expected, manifest_dir)
         staged.rename(destination)
     return report
 

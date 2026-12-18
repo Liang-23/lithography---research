@@ -7,6 +7,7 @@ Runnable both with pytest (`pytest tests/test_fd_gnn_physics.py`) and standalone
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -17,7 +18,7 @@ import sys
 import tarfile
 import tempfile
 import traceback
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, List, Tuple
@@ -32,7 +33,7 @@ for directory in (REPO_ROOT, SRC_DIR):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
-from fd_gnn import evaluate, train
+from fd_gnn import evaluate, run_metadata as metadata, train
 from fd_gnn.dataset import MetalSetDataset
 from fd_gnn.fft_ops import (
     SOCSFFTRenderer,
@@ -740,26 +741,48 @@ def test_12_colab_notebook_structure() -> None:
         assert all(token in source for token in tokens), tokens
 
 
-def test_13_colab_gate_control_and_summary() -> None:
-    """Simulate cells 4–7. No shell, Drive, network access or Phase C process is involved."""
+@contextmanager
+def _colab_fixture():
+    """Execute runner cells against temporary files and mock both Phase C commands."""
     cells = json.loads(_NOTEBOOK.read_text(encoding="utf-8"))["cells"]
     gate0, gate1, gate2, summary = ["".join(c["source"]) for c in cells[3:]]
     commands = []
 
-    def simulate(argv, *, check):
+    def simulate(argv, *, check, env):
         assert check and argv[1] == "-m"
         module = {"fd_gnn.train": train, "fd_gnn.evaluate": evaluate}[argv[2]]
         args = module.build_argparser().parse_args(argv[3:])
         commands.append(args)
-        if module is evaluate:
+        config = Path(args.config)
+        cfg = load_config(config)
+        splits = train.configured_manifests(config, cfg["data"])
+        with mock.patch.dict(os.environ, {metadata.COLAB_CONTEXT: env[metadata.COLAB_CONTEXT]}):
+            provenance = metadata.run_metadata(config, splits, torch.device("cpu"))
+        model_cfg = dict(cfg["model"])
+        if args.resist_sigmoid_head is not None:
+            model_cfg["resist_sigmoid_head"] = args.resist_sigmoid_head
+        common = {
+            **provenance, "model": args.model, "amp_enabled": args.amp,
+            "target_channel": cfg["data"]["target_channel"], "image_size": cfg["data"]["image_size"],
+            "k_cut": cfg["graph"]["k_cut"], "resist_sigmoid_head": model_cfg["resist_sigmoid_head"],
+            "num_parameters": 123,
+        }
+        if module is train:
+            ckpt = Path(args.output_dir) / f"{args.model}_best.pt"
+            train.save_checkpoint(ckpt, torch.nn.Linear(1, 1), model_name=args.model, config=cfg,
+                                  model_cfg=model_cfg, provenance=provenance, epoch=1)
+            metrics = {**common, "seed": cfg["train"]["seed"], "smoke_test": args.smoke_test,
+                       "checkpoint_sha256": metadata.sha256_file(ckpt), "best_epoch": 1}
+            ckpt.with_name(f"{args.model}_train_metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+        else:
             report = {
-                "model": args.model,
+                **common, "split": args.split, "num_samples": _SYNTHETIC_SPLITS["test"],
+                "checkpoint_sha256": metadata.sha256_file(Path(args.checkpoint)),
                 "metrics": {"mse": 0.1, "nmse": 0.2, "nmse_std": 0.03, "nmse_median": 0.19,
                             "ssim": 0.9, "peak_vram_mb": 701, "latency_ms_per_img": 7.2},
-                "shifted_test_metrics": {"nmse": 0.21},
+                "shifted_test_metrics": {"nmse": 0.21, "num_samples": _SYNTHETIC_SPLITS["test"]},
                 "shift_equivariance_diag": {"max_spatial_rel_l2": 1e-6},
                 "global_phase_invariance_diag": {"max_phase_rel_l2": 2e-6},
-                "num_parameters": 123,
             }
             if args.model != "direct_cnn":
                 report["w3_sparse_diagnostic"] = {"sparse_neg_fraction": 0.125}
@@ -767,12 +790,35 @@ def test_13_colab_gate_control_and_summary() -> None:
                 report["cross_mask_gm_shuffle_diag"] = {"mean_abs_diff": 0.015}
             Path(args.out_json).write_text(json.dumps(report), encoding="utf-8")
 
-    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output:
+    sha = "a" * 40
+
+    def fake_git(*args):
+        return {
+            ("rev-parse", "HEAD"): sha,
+            ("status", "--porcelain", "--untracked-files=all"): "?? src/fd_gnn_litho.egg-info/PKG-INFO",
+        }[args]
+
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output, \
+            mock.patch.object(pack, "SPLIT_SIZES", _SYNTHETIC_SPLITS), \
+            mock.patch.object(metadata, "_git", side_effect=fake_git):
+        base = Path(tmp)
+        root, manifests, _ = _synthetic_pilot(base)
+        archive = base / "pilot.tar"
+        pack.pack_pilot(root, archive, manifests)
+        pack.extract_pilot(archive, base / "data", manifests)
+        (base / "configs").mkdir()
+        for name in ("exp0004_pilot_128.yaml", "exp0004_w5_resist_probe.yaml"):
+            cfg = load_config(REPO_ROOT / "configs" / name)
+            for split in _SYNTHETIC_SPLITS:
+                cfg["data"][f"{split}_manifest"] = str(manifests / f"pilot_{split}.csv")
+            (base / "configs" / name).write_text(json.dumps(cfg), encoding="utf-8")
         shell = mock.Mock()
-        plan = mock.Mock()
+        plan = base / "06_Experiments/EXP-0004/Plan.md"
+        plan.parent.mkdir(parents=True)
         ns = {
-            "sys": sys, "os": os, "json": json, "subprocess": shell, "Path": lambda path: plan,
-            "DATA_ROOT": Path(tmp) / "data", "OUT_ROOT": Path(tmp), "env_meta": {},
+            "sys": sys, "os": os, "json": json, "subprocess": shell, "Path": Path, "GIT_SHA": sha,
+            "REPO_DIR": base, "DATA_ROOT": base / "data", "OUT_ROOT": base,
+            "env_meta": {"git_sha": sha, "git_dirty": False, "pilot": pack.verify_local_pilot(base / "data", manifests)},
             "write_json": lambda path, data: path.write_text(json.dumps(data), encoding="utf-8"),
         }
         shell.run.return_value.returncode = 1
@@ -783,54 +829,191 @@ def test_13_colab_gate_control_and_summary() -> None:
         exec(gate0, ns)
         assert ns["GATE0_PASSED"] and shell.run.call_args.kwargs["env"]["METALSET_ROOT"] == str(ns["DATA_ROOT"])
         shell.run.side_effect = simulate
-        with mock.patch.dict(sys.modules, {"yaml": SimpleNamespace(safe_load=json.loads)}):
-            plan.read_text.return_value = '{"experiment_state":"draft"}'
+        with mock.patch.dict(sys.modules, {"yaml": SimpleNamespace(safe_load=json.loads)}), \
+                mock.patch.object(pack, "MANIFEST_DIR", manifests):
+            plan.write_text('---\n{"experiment_state":"draft"}\n---\n', encoding="utf-8")
             with TestCase().assertRaisesRegex(RuntimeError, "Phase C"):
                 exec(gate1, ns)
             with TestCase().assertRaisesRegex(RuntimeError, "Gate 1"):
                 exec(gate2, ns)
             assert not commands
-            plan.read_text.return_value = json.dumps({
+            plan.write_text("---\n" + json.dumps({
+                "id": "EXP-0004",
                 "experiment_state": "preregistered", "approval_status": "approved",
                 "approved_by": "fixture", "approval_ref": "fixture", "plan_frozen_at": "fixture",
-            })
+            }) + "\n---\n", encoding="utf-8")
             exec(gate1, ns)
             exec(gate2, ns)
-            assert len(commands) == 20
-            assert [a.model for a in commands[:10:2]] == ["b0", "b2", "c2_l0", "c2_g2", "direct_cnn"]
-            assert [(a.model, a.resist_sigmoid_head) for a in commands[10::2]] == [
-                ("b0", False), ("b0", True), ("c2_g2", False), ("c2_g2", True), ("direct_cnn", None),
-            ]
-            assert len({a.out_json for a in commands[1::2]}) == 10
-            for tr, ev in zip(commands[::2], commands[1::2]):
-                assert tr.model == ev.model and tr.config == ev.config and tr.data_root == ev.data_root
-                assert tr.resist_sigmoid_head == ev.resist_sigmoid_head and ev.split == "test"
-                assert ev.w3_sparse_diagnostic and Path(ev.checkpoint) == Path(tr.output_dir) / f"{tr.model}_best.pt"
-                assert Path(ev.out_json) == Path(tr.output_dir) / f"{tr.model}_test_eval.json"
-            exec(gate1, ns)
+            yield ns, commands, plan, gate1, gate2, summary, output
+
+
+def test_13_colab_gate_control_and_summary() -> None:
+    """Simulate cells 4–7. No shell, Drive, network access or Phase C process is involved."""
+    with _colab_fixture() as (ns, commands, _, gate1, gate2, summary, output):
+        shell = ns["subprocess"]
+        assert len(commands) == 20
+        assert [a.model for a in commands[:10:2]] == ["b0", "b2", "c2_l0", "c2_g2", "direct_cnn"]
+        assert [(a.model, a.resist_sigmoid_head) for a in commands[10::2]] == [
+            ("b0", False), ("b0", True), ("c2_g2", False), ("c2_g2", True), ("direct_cnn", None),
+        ]
+        assert len({a.out_json for a in commands[1::2]}) == 10
+        for tr, ev in zip(commands[::2], commands[1::2]):
+            assert tr.model == ev.model and tr.config == ev.config and tr.data_root == ev.data_root
+            assert tr.resist_sigmoid_head == ev.resist_sigmoid_head and ev.split == "test"
+            assert ev.w3_sparse_diagnostic and Path(ev.checkpoint) == Path(tr.output_dir) / f"{tr.model}_best.pt"
+            assert Path(ev.out_json) == Path(tr.output_dir) / f"{tr.model}_test_eval.json"
+        exec(gate1, ns)
+        exec(gate2, ns)
+        assert len(commands) == 20  # All ten reports are resumable.
+        exec(summary, ns)
+        aggregate = json.loads((ns["OUT_ROOT"] / "exp0004_colab_summary.json").read_text(encoding="utf-8"))
+        assert len(aggregate["gate1"]) == len(aggregate["gate2"]) == 5
+        row = ns["comparison_row"](aggregate["gate2"][2])
+        assert row["W3 Sparse Neg%"] == 12.5 and row["gM Shuffle Diff"] == 0.015
+        assert ns["comparison_row"](aggregate["gate2"][-1])["W3 Sparse Neg%"] is None
+        for column in ("MSE", "NMSE mean", "NMSE std", "NMSE median", "SSIM", "Shifted NMSE", "ShiftErr",
+                       "PhaseErr", "W3 Sparse Neg%", "gM Shuffle Diff", "VRAM", "ms/img", "Params"):
+            assert column in output.getvalue()
+        exec(gate1.replace("INCLUDE_C2_G1 = False", "INCLUDE_C2_G1 = True"), ns)
+        assert len(commands) == 22 and commands[-1].model == "c2_g1"
+        ns["FORCE_RERUN"] = True
+        exec(gate2, ns)
+        assert len(commands) == 32
+        # A failed repeat must invalidate the previous success flag and block a partial export.
+        shell.run.side_effect = [None, None, RuntimeError("interrupted run")]
+        with TestCase().assertRaisesRegex(RuntimeError, "interrupted run"):
             exec(gate2, ns)
-            assert len(commands) == 20  # All ten reports are resumable.
+        assert len(ns["gate2_reports"]) == 1 and not ns["GATE2_COMPLETE"]
+        with TestCase().assertRaisesRegex(RuntimeError, "Both gates"):
             exec(summary, ns)
-            aggregate = json.loads((Path(tmp) / "exp0004_colab_summary.json").read_text(encoding="utf-8"))
-            assert len(aggregate["gate1"]) == len(aggregate["gate2"]) == 5
-            row = ns["comparison_row"](aggregate["gate2"][2])
-            assert row["W3 Sparse Neg%"] == 12.5 and row["gM Shuffle Diff"] == 0.015
-            assert ns["comparison_row"](aggregate["gate2"][-1])["W3 Sparse Neg%"] is None
-            for column in ("MSE", "NMSE mean", "NMSE std", "NMSE median", "SSIM", "Shifted NMSE", "ShiftErr",
-                           "PhaseErr", "W3 Sparse Neg%", "gM Shuffle Diff", "VRAM", "ms/img", "Params"):
-                assert column in output.getvalue()
-            exec(gate1.replace("INCLUDE_C2_G1 = False", "INCLUDE_C2_G1 = True"), ns)
-            assert len(commands) == 22 and commands[-1].model == "c2_g1"
-            ns["FORCE_RERUN"] = True
-            exec(gate2, ns)
-            assert len(commands) == 32
-            # A failed repeat must invalidate the previous success flag and block a partial export.
-            shell.run.side_effect = [None, None, RuntimeError("interrupted run")]
-            with TestCase().assertRaisesRegex(RuntimeError, "interrupted run"):
-                exec(gate2, ns)
-            assert len(ns["gate2_reports"]) == 1 and not ns["GATE2_COMPLETE"]
-            with TestCase().assertRaisesRegex(RuntimeError, "Both gates"):
+
+
+def test_14_frozen_text_hashes() -> None:
+    """Only a reversible change of all line endings can preserve a frozen digest."""
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pack, "SPLIT_SIZES", _SYNTHETIC_SPLITS):
+        base = Path(tmp)
+        root, manifests, config = _synthetic_pilot(base)
+        paths = {s: manifests / f"pilot_{s}.csv" for s in _SYNTHETIC_SPLITS}
+        lf = {s: p.read_bytes().replace(b"\r\n", b"\n") for s, p in paths.items()}
+        frozen = {s: hashlib.sha256(data).hexdigest() for s, data in lf.items()}
+        audit = {"manifests": {p.name: {"sha256": frozen[s]} for s, p in paths.items()}}
+        (manifests / "manifest_audit.json").write_text(json.dumps(audit), encoding="utf-8")
+        config_lf = config.read_bytes() + b"\n\n"
+        for eol in (b"\r\n", b"\n"):
+            for split, path in paths.items():
+                path.write_bytes(lf[split].replace(b"\n", eol))
+            config.write_bytes(config_lf.replace(b"\n", eol))
+            raw = {s: metadata.sha256_file(p) for s, p in paths.items()}
+            assert (raw == frozen) == (eol == b"\n")
+            assert metadata.manifest_hashes(paths) == frozen
+            inputs = metadata.input_hashes(config, paths)
+            assert inputs["config_raw_sha256"] == metadata.sha256_file(config)
+            assert inputs["config_sha256"] == hashlib.sha256(config_lf).hexdigest()
+            assert inputs["manifest_raw_sha256"] == raw and inputs["manifest_sha256"] == frozen
+            report, _ = pack.read_pilot_manifests(manifests)
+            assert report["manifest_sha256"] == {p.name: frozen[s] for s, p in paths.items()}
+            assert report["manifest_raw_sha256"] == {p.name: raw[s] for s, p in paths.items()}
+            archive = base / "pilot.tar"
+            if eol == b"\r\n":
+                packed = pack.pack_pilot(root, archive, manifests)
+            else:
+                # An archive made on Windows must verify on a Colab LF checkout.
+                assert pack.extract_pilot(archive, base / "local", manifests) == packed
+                assert pack.verify_local_pilot(base / "local", manifests)["payload_sha256"] == packed["payload_sha256"]
+
+        original = lf["train"]
+        changed = original.replace(b"family0", b"family9")
+        assert sum(a != b for a, b in zip(original, changed)) == 1
+        for invalid in (changed, changed.replace(b"\n", b"\r\n"), original[:-1],
+                        original.replace(b"\n", b"\r\n", 1), original.replace(b"\n", b"\r", 1),
+                        original.replace(b"\n", b"\r\r\n"), b"\xef\xbb\xbf" + original):
+            paths["train"].write_bytes(invalid)
+            with TestCase().assertRaisesRegex(ValueError, "SHA-256"):
+                pack.read_pilot_manifests(manifests)
+            with TestCase().assertRaisesRegex(ValueError, "SHA-256"):
+                metadata.manifest_hashes(paths)
+
+
+def test_15_colab_rejects_stale_artifacts() -> None:
+    """Neither a resume nor an export can confer missing provenance on a stale report."""
+    with _colab_fixture() as (ns, commands, plan, _, _, summary, _):
+        report = ns["gate2_reports"][0]
+        original = report.read_bytes()
+        checkpoint = report.with_name("b0_best.pt")
+        weights = checkpoint.read_bytes()
+        training = report.with_name("b0_train_metrics.json")
+        metrics = training.read_bytes()
+        export = ns["OUT_ROOT"] / "exp0004_colab_summary.json"
+        case = ns["gate2_cases"]()[0]
+
+        def rejected(error=ValueError):
+            with TestCase().assertRaises(error):
+                ns["run_case"](*case)
+            with TestCase().assertRaises(error):
                 exec(summary, ns)
+            assert not export.exists() and len(commands) == 20
+
+        approved = plan.read_bytes()
+        plan.write_bytes(approved.replace(b"preregistered", b"draft"))
+        rejected(RuntimeError)
+        plan.write_bytes(approved + b"changed")
+        rejected()
+        plan.write_bytes(approved)
+        for status in (" M src/fd_gnn/train.py", " M src/fd_gnn_litho.egg-info/PKG-INFO",
+                       "?? src/fd_gnn_litho.egg-info/other.py", None):
+            with mock.patch.object(metadata, "_git", side_effect=lambda *a: ns["GIT_SHA"] if a[0] == "rev-parse" else status):
+                rejected(RuntimeError)
+        with mock.patch.object(metadata, "_git", return_value="b" * 40):
+            rejected(RuntimeError)
+
+        for key, wrong in {
+            "git_sha": "b" * 40, "git_dirty": True, "experiment_id": "EXP-0001", "model": "c2_g2",
+            "target_channel": "litho", "resist_sigmoid_head": True, "split": "val", "seed": 43,
+            "config_sha256": "0" * 64, "effective_config_sha256": "0" * 64, "manifest_sha256": {},
+            "payload_sha256": "1" * 64, "checkpoint_sha256": "2" * 64, "num_samples": 1,
+            "metrics": {}, "w3_sparse_diagnostic": {},
+        }.items():
+            report.write_text(json.dumps({**json.loads(original), key: wrong}), encoding="utf-8")
+            rejected()
+        legacy = json.loads(original)
+        del legacy["payload_sha256"]
+        report.write_text(json.dumps(legacy), encoding="utf-8")
+        rejected()
+        report.write_bytes(original)
+        checkpoint.unlink()
+        rejected()
+        checkpoint.write_bytes(weights + b"x")
+        rejected()
+        checkpoint.write_bytes(weights)
+        training.write_text(json.dumps({**json.loads(metrics), "seed": 99}), encoding="utf-8")
+        rejected()
+        training.write_bytes(metrics)
+
+        # Even updating both reported digests cannot make a swapped W5 checkpoint valid.
+        checkpoint.write_bytes(ns["gate2_reports"][1].with_name("b0_best.pt").read_bytes())
+        for path, data in ((training, metrics), (report, original)):
+            path.write_text(json.dumps({**json.loads(data), "checkpoint_sha256": metadata.sha256_file(checkpoint)}),
+                            encoding="utf-8")
+        rejected()
+        checkpoint.write_bytes(weights)
+        report.write_bytes(original)
+        training.write_bytes(metrics)
+        png = ns["DATA_ROOT"] / "litho/cell0.png"
+        body = png.read_bytes()
+        png.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))
+        rejected()
+        png.write_bytes(body)
+
+        cases = ns["gate2_reports"]
+        for bad in (cases[:-1], [cases[1], *cases[1:]], [ns["gate1_reports"][0], *cases[1:]]):
+            ns["gate2_reports"] = bad
+            with TestCase().assertRaisesRegex(ValueError, "matrix"):
+                exec(summary, ns)
+            assert not export.exists()
+        ns["gate2_reports"] = cases
+        assert ns["run_case"](*case) == report and len(commands) == 20
+        exec(summary, ns)
+        assert export.is_file()
 
 
 def _run_all() -> int:
@@ -848,6 +1031,8 @@ def _run_all() -> int:
         ("Test 11: Pilot Corruption, Split & Path Checks", test_11_pilot_rejects_invalid_inputs),
         ("Test 12: Colab Notebook Format & Cell Structure", test_12_colab_notebook_structure),
         ("Test 13: Colab Gate Control, Resume & Summary", test_13_colab_gate_control_and_summary),
+        ("Test 14: Frozen LF/CRLF Digests & Byte Tampering", test_14_frozen_text_hashes),
+        ("Test 15: Colab Report, Checkpoint, Payload & Matrix Rejection", test_15_colab_rejects_stale_artifacts),
     ]
     passed = 0
     failed = 0
