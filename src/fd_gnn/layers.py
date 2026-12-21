@@ -25,7 +25,7 @@ controlled ablation.
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -130,6 +130,22 @@ class ZeroInitLinear(nn.Linear):
             nn.init.zeros_(self.bias)
 
 
+def bounded_film_gamma(gamma: torch.Tensor, bound: Optional[float]) -> torch.Tensor:
+    if bound is None:
+        return gamma
+    if isinstance(bound, bool) or not isinstance(bound, (int, float)) or not math.isfinite(bound) or bound <= 0:
+        raise ValueError("film_gamma_bound must be finite and positive")
+    return bound * torch.tanh(gamma / bound)
+
+
+def scaled_safe_complex_abs(z: torch.Tensor, rho: torch.Tensor, delta: float = 1e-12) -> torch.Tensor:
+    """Recover the physical soft modulus from a smooth-gauge state."""
+    with disable_autocast(z.device):
+        z = z.to(_promote_complex_dtype(z.dtype))
+        energy = z.real.square() + z.imag.square()
+        return (torch.sqrt(rho.unsqueeze(-1) * energy + delta * delta) - delta).clamp_min(0.0)
+
+
 class Alt1DualStreamLayer(nn.Module):
     """Single round of Alt 1 Dual-Stream Equivariant MPNN + Bidirectional D_q Trispectrum."""
 
@@ -142,8 +158,16 @@ class Alt1DualStreamLayer(nn.Module):
         softmod_tau: float = 1.0,
         use_equivariant_stream: bool = True,
         film_dim: int = 0,
+        film_gamma_bound: Optional[float] = None,
+        complex_transport_mode: str = "legacy",
     ) -> None:
         super().__init__()
+        if complex_transport_mode not in ("legacy", "smooth_gauge"):
+            raise ValueError("Unknown complex_transport_mode")
+        if complex_transport_mode == "smooth_gauge" and not use_equivariant_stream:
+            raise ValueError("smooth_gauge requires the complex stream")
+        self.complex_transport_mode = complex_transport_mode
+        self.film_gamma_bound = film_gamma_bound
         if softmod_tau <= 0.0:
             raise ValueError(f"softmod_tau must be > 0, got {softmod_tau}")
         self.d_inv = d_inv
@@ -233,10 +257,22 @@ class Alt1DualStreamLayer(nn.Module):
         num_diff_nodes: int,
         return_tau: bool = False,
         g_m: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        *,
+        a_sq: Optional[torch.Tensor] = None,
+        a_scale: Optional[torch.Tensor] = None,
+        return_diff: bool = False,
+        observe: Optional[Callable] = None,
+    ) -> Union[Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]],
+               Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]]:
         """Execute one full Alt 1 Dual-Stream + D_q 4-point trispectrum round."""
         with disable_autocast(h_inv.device):
             bsz, num_nodes, _ = h_inv.shape
+            rho = None
+            if self.complex_transport_mode == "smooth_gauge":
+                if (a_sq is None or a_scale is None or a_sq.shape != (bsz, num_nodes)
+                        or a_scale.shape != a_sq.shape):
+                    raise ValueError("smooth_gauge requires (B, N) node energies and scales")
+                rho = a_sq / a_scale.square()
             num_pairs = int(pair_k_idx.shape[0])
             # Autocast does not upcast tensors produced in an outer AMP region.
             real_dtype = _promote_real_dtype(self.mlp_omega[0].weight.dtype)
@@ -319,7 +355,12 @@ class Alt1DualStreamLayer(nn.Module):
                 if z_eq is None:
                     raise ValueError("z_eq must be provided when use_equivariant_stream=True")
                 if num_pairs > 0:
-                    p_unit = p_kl / (p_abs + self.eps)  # (B, P), e^{-i 2 pi (k-l) . Delta}
+                    if rho is None:
+                        p_unit = p_kl / (p_abs + self.eps)
+                    else:
+                        # z_k = (A_k / s_k) t_k. Never divide by a spectrum coefficient.
+                        p_unit = (a_scale[:, pair_k_idx] * (a_sq[:, pair_l_idx] / a_scale[:, pair_l_idx])
+                                  / (p_abs + self.eps))
                     z_l = z_eq[:, pair_l_idx, :]  # (B, P, d_eq), e^{-i 2 pi l . Delta}
                     v_kl = p_unit.unsqueeze(-1) * z_l  # (B, P, d_eq), e^{-i 2 pi k . Delta}
 
@@ -339,7 +380,8 @@ class Alt1DualStreamLayer(nn.Module):
                     m_eq_attn = segment_complex_sum(alpha_eq.unsqueeze(-1) * w_v, pair_k_idx, num_nodes)
 
                     # 3. Smooth soft-modulus pooling (strictly permutation-inv & U(1)-equivariant)
-                    v_mod = safe_complex_abs(v_kl)  # (B, P, d_eq), 0*Delta & global-phase inv
+                    v_mod = (safe_complex_abs(v_kl) if rho is None else
+                             scaled_safe_complex_abs(v_kl, rho[:, pair_k_idx]))
                     beta = segment_softmax(v_mod / self.softmod_tau, pair_k_idx, num_nodes)  # (B, P, d_eq)
                     m_eq_softmod = segment_complex_sum(beta * w_v, pair_k_idx, num_nodes)
 
@@ -350,23 +392,38 @@ class Alt1DualStreamLayer(nn.Module):
                     )
 
                 # Strictly bias-free complex linear map + magnitude-gated real residual gate
-                m_eq_abs = safe_complex_abs(m_eq)  # (B, N, 3*d_eq)
+                m_eq_abs = safe_complex_abs(m_eq) if rho is None else scaled_safe_complex_abs(m_eq, rho)
                 gate = torch.sigmoid(self.mlp_gate(torch.cat([h_inv_next, m_eq_abs], dim=-1)))
+                if observe is not None:
+                    observe("gate", gate)
                 z_eq_next = z_eq + gate * self.w_complex(m_eq)
 
             if self.film is not None:
                 if g_m is None or g_m.shape != (bsz, self.film.in_features) or g_m.is_complex():
                     raise ValueError("Layer FiLM requires one real descriptor per mask")
                 modulation = self.film(g_m.to(real_dtype)).unsqueeze(1)
-                gamma, beta = modulation[..., :2 * self.d_inv].chunk(2, dim=-1)
+                raw, beta = modulation[..., :2 * self.d_inv].chunk(2, dim=-1)
+                gamma = bounded_film_gamma(raw, self.film_gamma_bound)
+                if observe is not None:
+                    observe("gamma_inv_raw", raw)
+                    observe("gamma_inv", gamma)
+                    observe("beta_inv", beta)
                 h_inv_next = (1.0 + gamma) * h_inv_next + beta
                 if self.use_equivariant_stream:
                     # Never add an invariant offset to a phase-carrying stream.
-                    z_eq_next = (1.0 + modulation[..., 2 * self.d_inv:]) * z_eq_next
+                    raw_eq = modulation[..., 2 * self.d_inv:]
+                    gamma_eq = bounded_film_gamma(raw_eq, self.film_gamma_bound)
+                    if observe is not None:
+                        observe("gamma_eq_raw", raw_eq)
+                        observe("gamma_eq", gamma_eq)
+                    z_eq_next = (1.0 + gamma_eq) * z_eq_next
 
-            if return_tau:
-                return h_inv_next, z_eq_next, tau_kl
-            return h_inv_next, z_eq_next, None
+            result = (h_inv_next, z_eq_next, tau_kl if return_tau else None)
+            if return_diff:
+                if not num_pairs:
+                    d_q_eq = p_kl.new_zeros(bsz, num_diff_nodes, self.d_q)
+                return (*result, d_q_eq)
+            return result
 
 
 class NaiveAttnMaxLayer(nn.Module):

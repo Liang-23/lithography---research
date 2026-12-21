@@ -17,12 +17,12 @@ Features:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import random
 import time
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -30,6 +30,9 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, RandomSampler
 
+from .audit_invariants import (
+    BASE, EvidenceError, add_hex, epoch_scores, require_epoch_coverage, selection_key,
+)
 from .dataset import MetalSetDataset, build_ram_cache
 from .fft_ops import mask_to_spectrum
 from .graph_builder import PupilFrequencyGraph
@@ -37,7 +40,7 @@ from .metrics import (
     edge_contour_error,
     global_phase_invariance_error,
     mse,
-    nmse,
+    per_mask_error_evidence,
     physical_validity_diagnostics,
     require_same_shape,
     shift_equivariance_error,
@@ -47,9 +50,118 @@ from .metrics import (
 )
 from .models import (
     DIRECT_CNN_ACTIVATIONS, MODEL_NAMES, RESIST_HEAD_TYPES, ResistSigmoidHead,
-    build_model, count_parameters, resolve_model_config, resolve_resist_head_type,
+    build_model, count_parameters, resolve_exp0006_model_config, resolve_model_config, resolve_resist_head_type,
 )
-from .run_metadata import effective_config_hash, run_metadata, sha256_file
+from .run_metadata import (
+    colab_context,
+    effective_config_hash, load_verified_checkpoint, publish_checkpoint, run_metadata, sha256_file,
+    artifact_path, audit_training, frozen_stems, publish_training_index, start_ledger, training_identity, write_artifact,
+)
+
+
+class StabilityRecorder:
+    """Opt-in EXP-0006 telemetry. The sink receives only JSON-safe scalar records."""
+
+    def __init__(self, model=None, emit=None):
+        self.model = model
+        self.events = []
+        self.emit = self.events.append if emit is None else emit
+        self.last_valid = self.failure = self.location = None
+        self.aggregate = {}
+        self.previous = None
+        self.peaks = dict(epoch_11=None, window=None, overall=None)
+        self.epoch = 0
+
+    def begin_step(self, epoch, batch_index, stems):
+        if self.failure or self.location is not None:
+            raise RuntimeError("Recorder failed or step still open")
+        if self.epoch != epoch and self.aggregate:
+            raise RuntimeError("Finish the current telemetry epoch first")
+        self.epoch = epoch
+        self.location = dict(epoch=epoch, batch=batch_index, stems=list(stems))
+        self.values = {}
+        if self.model is not None and hasattr(self.model, "observer"):
+            self.model.observer = self.observe
+
+    def _detach(self):
+        if self.model is not None and getattr(self.model, "observer", None) == self.observe:
+            self.model.observer = None
+
+    def fail(self, field):
+        if self.failure is None:
+            self._detach()
+            self.failure = dict(kind="failure", field=field, location=self.location or dict(epoch=self.epoch),
+                                last_valid=self.last_valid)
+            self.emit(self.failure)
+        raise FloatingPointError(f"Non-finite stability observation: {self.failure}")
+
+    def _finite(self, name, value):
+        if not math.isfinite(value):
+            self.fail(name)
+        return value
+
+    @torch.no_grad()
+    def observe(self, name, tensor):
+        if self.location is None:
+            raise RuntimeError("Call begin_step before observing")
+        if torch.is_tensor(tensor):
+            x = tensor.detach()
+            value = x.abs().amax().item() if x.numel() else 0.0
+        else:
+            value = float(tensor)
+        self.values[name] = self._finite(name, value)
+
+    @torch.no_grad()
+    def observe_gradients(self, model, phase):
+        groups = {}
+        for name, p in model.named_parameters():
+            if p.grad is not None:
+                module = ".".join(name.split(".")[:2]) if name.startswith("layers.") else name.split(".")[0]
+                groups.setdefault(module, []).append(p.grad.detach().norm())
+        norms = []
+        for module, tensors in groups.items():
+            norm = torch.stack(tensors).norm()
+            self.observe(f"grad.{phase}.{module}", norm)
+            norms.append(norm)
+        self.observe(f"grad.{phase}.global", torch.stack(norms).norm() if norms else 0.)
+
+    def end_step(self):
+        self._detach()
+        if self.failure or self.location is None:
+            raise RuntimeError("No valid step to finish")
+        for name, value in self.values.items():
+            stat = self.aggregate.setdefault(name, dict(count=0, mean=0., max=-math.inf))
+            stat["count"] += 1
+            stat["mean"] += (value - stat["mean"]) / stat["count"]
+            if value > stat["max"]:
+                stat.update(max=value, batch=self.location["batch"], stems=self.location["stems"])
+        self.last_valid = dict(**self.location, values=self.values)
+        if 8 <= self.epoch <= 15:
+            self.emit(dict(kind="batch", **self.last_valid))
+        self.location = None
+
+    def end_epoch(self, val_nmse=None):
+        if self.failure or self.location is not None:
+            raise RuntimeError("Cannot finish a failed or active step")
+        row = dict(kind="epoch", epoch=self.epoch, metrics=self.aggregate)
+        if val_nmse is not None:
+            value = self._finite("val_nmse", float(val_nmse))
+            row.update(val_nmse=value)
+            if self.previous is not None and self.previous[0] == self.epoch - 1:
+                ratio = self._finite("Q_e", value / max(self.previous[1], 1e-12))
+                row.update(Q_e=ratio, spike=ratio >= 10, severe=ratio >= 80)
+                for key, relevant in (("epoch_11", self.epoch == 11), ("window", 8 <= self.epoch <= 15),
+                                      ("overall", True)):
+                    if relevant and (self.peaks[key] is None or self.peaks[key]["Q_e"] < ratio):
+                        self.peaks[key] = dict(epoch=self.epoch, Q_e=ratio)
+            self.previous = self.epoch, value
+        self.emit(row)
+        self.aggregate = {}
+        return row
+
+    def close(self):
+        self._detach()
+        return dict(peaks=self.peaks, failure=self.failure)
 
 
 def _parse_scalar(raw: str) -> Any:
@@ -204,16 +316,25 @@ class EarlyStopping:
     best_epoch: int = 0
     bad_epochs: int = 0
     early_stopped: bool = False
+    best_fraction: Optional[Fraction] = None
 
     def __post_init__(self) -> None:
         if self.patience < 1 or self.min_epoch < 0:
             raise ValueError("early-stop patience must be positive and min-epoch nonnegative")
 
-    def update(self, epoch: int, val_nmse: float) -> bool:
+    def update(self, epoch: int, val_nmse: float, *, selection_fraction: Optional[Fraction] = None) -> bool:
         """Return whether this epoch should replace the checkpoint."""
         if not math.isfinite(val_nmse):
             raise FloatingPointError(f"Non-finite validation NMSE at epoch {epoch}")
-        if val_nmse < self.best_val_nmse:
+        if val_nmse < 0 or (selection_fraction is not None and
+                            (not isinstance(selection_fraction, Fraction) or selection_fraction < 0)):
+            raise EvidenceError("Invalid validation NMSE")
+        improved = val_nmse < self.best_val_nmse
+        if selection_fraction is not None:
+            previous = self.best_fraction if self.best_fraction is not None else self.best_val_nmse
+            improved = selection_fraction < previous
+        if improved:
+            self.best_fraction = selection_fraction
             self.best_val_nmse = val_nmse
             self.best_epoch = epoch
             self.bad_epochs = 0
@@ -224,12 +345,56 @@ class EarlyStopping:
         return False
 
 
-def save_checkpoint(path: Path, model: torch.nn.Module, **metadata: Any) -> None:
+def save_checkpoint(path: Path, model: torch.nn.Module, **metadata: Any) -> str:
     """Restrict the checkpoint to plain JSON values and a flat tensor dictionary."""
     # Normalize e.g. TorchVersion (str subclass), pathlib paths and YAML dates.
     payload = json.loads(json.dumps(metadata, default=str, allow_nan=False))
     payload["model_state_dict"] = dict(model.state_dict())
-    torch.save(payload, path)
+    return publish_checkpoint(path, payload)
+
+
+@torch.no_grad()
+def _error_rows(predictions, targets, stems):
+    errors = per_mask_error_evidence(predictions, targets)
+    values = torch.stack([errors[k] for k in BASE[:2]], dim=1).tolist()
+    rows = []
+    for stem, (squared, energy) in zip(stems, values):
+        row = dict(stem=stem, squared_error_sum_fp64=squared, target_energy_fp64=energy)
+        add_hex(row, BASE[:2])
+        rows.append(row)
+    return rows
+
+
+@torch.no_grad()
+def validation_rows(model, loader, device, *, use_amp=False, cpu_scores=False) -> list[dict]:
+    """One FP32 graph per image. Loader partitioning never selects a kernel shape."""
+    model.eval()
+    rows = []
+    with torch.amp.autocast(device.type, enabled=False):
+        for masks, targets, stems in loader:
+            validate_batch(masks, targets, stems)
+            masks = masks.to(device, dtype=torch.float32, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            for i, stem in enumerate(stems):
+                mask, target = masks[i:i+1], targets[i:i+1]
+                pred = model(mask)
+                require_same_shape(pred, mask, "validation prediction/mask")
+                if not torch.isfinite(pred).all():
+                    raise FloatingPointError("Non-finite validation prediction")
+                # EXP-0006 must reproduce the exact FP64 reduction in build_mask_evidence.
+                row, = _error_rows(pred.cpu(), target.cpu(), [stem]) if cpu_scores else _error_rows(pred, target, [stem])
+                pv = physical_validity_diagnostics(pred)
+                row.update(pixels=pred.numel(), ssim=ssim(pred, target).item(),
+                           spectral_rel_l2=spectral_rel_l2(pred, target),
+                           min_intensity=pv["min_intensity"], hermitian_residual=pv["hermitian_residual"],
+                           negative_pixels=int((pred < 0).sum().item()), **edge_contour_error(pred, target))
+                rows.append(row)
+    if not rows:
+        raise EvidenceError("Empty validation set")
+    dataset = getattr(loader, "dataset", None)
+    if hasattr(dataset, "records"):
+        require_epoch_coverage([r["stem"] for r in rows], _stems(dataset), split="val")
+    return rows
 
 
 @torch.no_grad()
@@ -238,66 +403,33 @@ def evaluate_epoch(
     loader: DataLoader,
     device: torch.device,
     use_amp: bool = False,
+    cpu_scores: bool = False,
 ) -> Dict[str, Any]:
-    model.eval()
-    total_mse = 0.0
-    total_nmse = 0.0
-    total_ssim = 0.0
-    total_sobel = 0.0
-    total_contour_err = 0.0
-    total_spec_l2 = 0.0
-    min_intensity = float("inf")
-    neg_pixels = 0
-    total_pixels = 0
-    max_hermitian = 0.0
-    n_samples = 0
-
     t0 = time.perf_counter()
-    for masks, targets, stems in loader:
-        validate_batch(masks, targets, stems)
-        masks = masks.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
-        bsz = masks.shape[0]
-        with torch.amp.autocast(device.type, enabled=use_amp and device.type == "cuda"):
-            preds = model(masks)
-        require_same_shape(preds, masks, "validation prediction/mask")
-        preds = preds.float()
-        if not torch.isfinite(preds).all():
-            raise FloatingPointError("Non-finite validation prediction")
-
-        total_mse += float(mse(preds, targets).item()) * bsz
-        total_nmse += float(nmse(preds, targets).item()) * bsz
-        total_ssim += float(ssim(preds, targets).item()) * bsz
-        ec = edge_contour_error(preds, targets)
-        total_sobel += ec["sobel_grad_l1"] * bsz
-        total_contour_err += ec["contour_err"] * bsz
-        total_spec_l2 += spectral_rel_l2(preds, targets) * bsz
-        pv = physical_validity_diagnostics(preds)
-        min_intensity = min(min_intensity, pv["min_intensity"])
-        neg_pixels += int((preds < 0.0).sum().item())
-        total_pixels += int(preds.numel())
-        max_hermitian = max(max_hermitian, pv["hermitian_residual"])
-        n_samples += bsz
-
+    rows = validation_rows(model, loader, device, use_amp=use_amp, cpu_scores=cpu_scores)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if not n_samples:
-        raise ValueError("Empty validation set")
-    denom = n_samples
+    pixels = rows[0]["pixels"]
+    if any(r["pixels"] != pixels for r in rows):
+        raise EvidenceError("Inconsistent validation shape")
+    scores = epoch_scores(rows, pixels, "val")
     return {
-        "mse": total_mse / denom,
-        "nmse": total_nmse / denom,
-        "ssim": total_ssim / denom,
-        "sobel_grad_l1": total_sobel / denom,
-        "contour_err": total_contour_err / denom,
-        "spectral_rel_l2": total_spec_l2 / denom,
-        "min_intensity": min_intensity,
-        "neg_fraction": float(neg_pixels) / float(max(total_pixels, 1)),
-        "max_hermitian_residual": max_hermitian,
-        "latency_ms_per_img": elapsed_ms / denom,
-        "num_samples": n_samples,
+        **{k[4:]: v for k, v in scores.items()},
+        **{k: math.fsum(r[k] for r in rows) / len(rows)
+           for k in ("ssim", "sobel_grad_l1", "contour_err", "spectral_rel_l2")},
+        "min_intensity": min(r["min_intensity"] for r in rows),
+        "neg_fraction": sum(r["negative_pixels"] for r in rows) / (len(rows) * pixels),
+        "max_hermitian_residual": max(r["hermitian_residual"] for r in rows),
+        "latency_ms_per_img": (time.perf_counter() - t0) * 1000.0 / len(rows),
+        "num_samples": len(rows),
+        "validation_rows": rows,
     }
+
+
+def _stems(dataset):
+    if hasattr(dataset, "records"):
+        return tuple(r["stem"] for r in dataset.records)
+    return tuple(item[2] for item in dataset)
 
 
 def _data_loaders(
@@ -319,6 +451,8 @@ def effective_training_config(
     cfg: Dict[str, Any], model_cfg: Dict[str, Any], *, model_name: str, **overrides: Any,
 ) -> Dict[str, Any]:
     """Resolve head-specific AdamW defaults identically for the runner and trainer."""
+    if cfg.get("experiment_id") == "EXP-0006":
+        model_cfg = resolve_exp0006_model_config(model_name, model_cfg)
     train_cfg = {**cfg.get("train", {}), **overrides}
     head = resolve_resist_head_type(model_cfg.get("resist_head_type"), model_cfg.get("resist_sigmoid_head", False))
     if head != "none":
@@ -363,15 +497,24 @@ def _scalar_head_metrics(head: ResistSigmoidHead) -> Dict[str, float]:
 def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path)
+    context = colab_context()
+    exp6 = cfg.get("experiment_id") == "EXP-0006"
+    if exp6 or context.get("experiment_id") == "EXP-0006":
+        from .exp0006 import dispatch_args, build_case_model
+        case = dispatch_args(cfg_path, context, args, "train")
+        cfg = case.config
     data_cfg = cfg.get("data", {})
     graph_cfg = cfg.get("graph", {})
-    model_cfg = resolve_model_config(
+    model_cfg = case.model_cfg if exp6 else resolve_model_config(
         args.model, cfg.get("model", {}), resist_sigmoid_head=args.resist_sigmoid_head,
         resist_head_type=getattr(args, "resist_head_type", None),
         direct_cnn_activation=getattr(args, "direct_cnn_activation", None),
     )
     train_cfg = cfg.get("train", {})
     exp5 = cfg.get("experiment_id") == "EXP-0005"
+    telemetry = exp6 and train_cfg.get("stability_telemetry", False)
+    if not isinstance(telemetry, bool):
+        raise ValueError("stability_telemetry must be boolean")
 
     if args.target_channel is not None:
         data_cfg["target_channel"] = args.target_channel
@@ -380,7 +523,7 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     seed_everything(seed)
     device = resolve_device(args.device)
     use_amp = bool(args.amp and device.type == "cuda")
-    manifests = configured_manifests(cfg_path, data_cfg)
+    manifests = case.manifests if exp6 else configured_manifests(cfg_path, data_cfg)
     provenance = run_metadata(cfg_path, manifests, device)
     if exp5:
         from .exp0005 import require_dispatch
@@ -404,7 +547,8 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     k_cut = int(graph_cfg.get("k_cut", 16))
     graph = PupilFrequencyGraph(grid_size=image_size, k_cut=k_cut)
 
-    model = build_model(args.model, graph, {"model": model_cfg}).to(device)
+    model = (build_case_model(args.model, graph, model_cfg) if exp6 else
+             build_model(args.model, graph, {"model": model_cfg})).to(device)
     n_params = count_parameters(model)
 
     max_train = args.max_train_samples if args.max_train_samples is not None else (4 if args.smoke_test else None)
@@ -445,7 +589,14 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             raise ValueError("EXP-0005 effective config does not match the dispatched case")
         provenance.update(experiment_id="EXP-0005", stage=cfg["stage"], effective_config_sha256=effective_hash,
                           seed=seed, rng_protocol=train_cfg["rng_protocol"])
+    if exp6:
+        if not use_amp or effective_config_hash(effective) != case.context["effective_config_sha256"]:
+            raise EvidenceError("EXP-0006 training precision or settings mismatch")
+        from .run_metadata import _check_fields
+        provenance.update(rng_protocol=train_cfg["rng_protocol"], resist_head_type=head_type)
+        _check_fields(provenance, case.provenance, "EXP-0006 training")
     provenance.update(resist_head_type=head_type, **head_options)
+    formal = exp5 or exp6 or "variant" in provenance
 
     if "train" in manifests:
         train_ds = MetalSetDataset(
@@ -487,6 +638,12 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             max_samples=max_val or 2,
         )
 
+    train_stems, val_stems = _stems(train_ds), _stems(val_ds)
+    if formal:
+        if not {"train", "val"} <= manifests.keys() or (train_stems, val_stems) != frozen_stems(manifests, provenance):
+            raise EvidenceError("Training dataset differs from frozen manifests")
+        if (exp5 or exp6) and (len(train_stems), len(val_stems)) != (1000, 200):
+            raise EvidenceError("Formal training requires frozen 1000/200 splits")
     cache_build_sec = cache_mb = 0.0
     if cache_resized_in_ram:
         build_ram_cache((train_ds, val_ds), getattr(args, "max_cache_mb", 1024.0))
@@ -509,12 +666,37 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     best_ckpt = out_dir / f"{args.model}_best.pt"
     last_ckpt = out_dir / f"{args.model}_last.pt"
+    identity = training_identity(args.model, provenance, effective)
+    evidence_path = artifact_path(out_dir, args.model, provenance, "epoch_evidence.jsonl")
+    if out_dir.is_symlink() or evidence_path.is_symlink():
+        raise EvidenceError("Unsafe training output")
+    if exp5 or exp6:
+        reserved = (best_ckpt, last_ckpt, evidence_path, out_dir / f"{args.model}_train_metrics.json",
+                    out_dir / "training_artifacts.json", out_dir / "artifact_index.json",
+                    out_dir / f"{args.model}_test_eval.json", out_dir / "diagnostics.json")
+        if telemetry:
+            reserved += (out_dir / "stability_telemetry.jsonl",)
+        if any(p.exists() or p.is_symlink() for p in reserved):
+            raise EvidenceError("Refusing to overwrite existing run artifacts")
+    if formal:
+        start_ledger(out_dir, args.model, provenance, identity)
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
     best_val_mse = float("inf")
     history: List[Dict[str, Any]] = []
+    recorder = None
+    if telemetry:
+        telemetry_path = out_dir / "stability_telemetry.jsonl"
+        with telemetry_path.open("x", encoding="utf-8"):
+            pass
+
+        def emit(record):
+            with telemetry_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, allow_nan=False) + "\n")
+
+        recorder = StabilityRecorder(model, emit)
     train_start = time.perf_counter()
 
     for epoch in range(1, epochs + 1):
@@ -524,51 +706,84 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         ep_t0 = time.perf_counter()
         lr_used = float(optimizer.param_groups[0]["lr"])
         head_lr_used = float(optimizer.param_groups[-1]["lr"])
-        order = hashlib.sha256()
-        for masks, targets, stems in train_loader:
+        train_rows = []
+        for batch_index, (masks, targets, stems) in enumerate(train_loader):
             validate_batch(masks, targets, stems)
-            # One JSON string per line, independent of batch boundaries.
-            for stem in stems:
-                order.update((json.dumps(stem, ensure_ascii=False) + "\n").encode("utf-8"))
             masks = masks.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
+            if recorder:
+                recorder.begin_step(epoch, batch_index, stems)
+                recorder.observe("lr", lr_used)
+                recorder.observe("amp_scale", scaler.get_scale())
 
             with torch.amp.autocast("cuda", enabled=use_amp):
                 preds = model(masks)
+            if recorder:
+                recorder.observe("prediction", preds)
             require_same_shape(preds, masks, "training prediction/mask")
+            train_rows.extend(_error_rows(preds, targets, stems))
             loss = mse(preds, targets)
             if ssim_weight > 0.0:
                 loss = loss + ssim_weight * (1.0 - ssim(preds, targets))
+            if recorder:
+                recorder.observe("loss", loss)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite training loss at epoch {epoch}: {loss.item()}")
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), grad_clip if grad_clip > 0.0 else float("inf"), error_if_nonfinite=True
-            )
+            if recorder:
+                recorder.observe_gradients(model, "pre_clip")
+            try:
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), grad_clip if grad_clip > 0.0 else float("inf"), error_if_nonfinite=True
+                )
+            except RuntimeError as exc:
+                if recorder and "non-finite" in str(exc):
+                    recorder.fail("clip_grad_norm")
+                raise
+            if recorder:
+                recorder.observe_gradients(model, "post_clip")
+                before = [p.detach().clone() for p in model.parameters()]
             scaler.step(optimizer)
             scaler.update()
+            if recorder:
+                updates = [(p.detach() - old).norm() for p, old in zip(model.parameters(), before)]
+                recorder.observe("update_norm", torch.stack(updates).norm())
+                del before
+                recorder.end_step()
             bsz = masks.shape[0]
             ep_loss += float(loss.item()) * bsz
             n_tr += bsz
 
+        order = [r["stem"] for r in train_rows]
+        coverage = require_epoch_coverage(order, train_stems, split="train")
         scheduler.step()
-        val_metrics = evaluate_epoch(model, val_loader, device, use_amp=False)
+        try:
+            val_metrics = evaluate_epoch(model, val_loader, device, use_amp=False, cpu_scores=exp6)
+        except (FloatingPointError, EvidenceError) as exc:
+            if recorder:
+                recorder.fail(f"validation: {exc}")
+            raise
+        if recorder:
+            recorder.end_epoch(val_metrics["nmse"])
+        val_rows = val_metrics.pop("validation_rows")
+        coverage.update(require_epoch_coverage([r["stem"] for r in val_rows], val_stems, split="val"))
+        key = selection_key(val_rows)
         ep_sec = time.perf_counter() - ep_t0
         row = {
             "epoch": epoch,
             "train_loss": ep_loss / max(n_tr, 1),
             "lr": lr_used,
             "lr_used": lr_used,
-            "epoch_order_sha256": order.hexdigest(),
+            "resist_head_lr": head_lr_used,
+            **epoch_scores(train_rows, image_size * image_size, "train"),
+            **coverage,
             "epoch_sec": ep_sec,
             **{f"val_{k}": v for k, v in val_metrics.items()},
         }
-        if getattr(model, "resist_head", None) is not None:
-            row["resist_head_lr"] = head_lr_used
-            if isinstance(model.resist_head, ResistSigmoidHead):
-                row["resist_head"] = _scalar_head_metrics(model.resist_head)
+        if isinstance(getattr(model, "resist_head", None), ResistSigmoidHead):
+            row["resist_head"] = _scalar_head_metrics(model.resist_head)
         history.append(row)
 
         best_val_mse = min(best_val_mse, val_metrics["mse"])
@@ -576,8 +791,20 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             model_name=args.model, config=cfg, model_cfg=model_cfg, epoch=epoch,
             val_metrics=val_metrics, provenance=provenance, effective_config=effective,
         )
-        if stopping.update(epoch, val_metrics["nmse"]):
-            save_checkpoint(best_ckpt, model, **checkpoint_meta)
+        evidence = dict(epoch=epoch, train_order=order, train_rows=train_rows, val_rows=val_rows)
+        if stopping.update(epoch, val_metrics["nmse"], selection_fraction=key):
+            best_hash = save_checkpoint(best_ckpt, model, checkpoint_role="best", **checkpoint_meta)
+            load_verified_checkpoint(best_ckpt, expected_sha256=best_hash)
+            best_size = best_ckpt.stat().st_size
+            evidence["best_update"] = dict(
+                epoch=epoch, numerator=row["val_selection_numerator"], denominator=row["val_selection_denominator"],
+                sha256=best_hash, size=best_size, identity_sha256=identity,
+            )
+            if exp6:
+                with (out_dir / "checkpoint_events.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(evidence["best_update"], allow_nan=False) + "\n")
+        with evidence_path.open("wb" if epoch == 1 else "ab") as stream:
+            stream.write((json.dumps(evidence, allow_nan=False, ensure_ascii=False) + "\n").encode("utf-8"))
 
         print(
             f"[Epoch {epoch:03d}/{epochs:03d}] train_loss={row['train_loss']:.6f} "
@@ -589,8 +816,11 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             break
 
     # Preserve the final epoch before restoring the actual selected weights.
-    save_checkpoint(last_ckpt, model, **checkpoint_meta)
-    best = torch.load(best_ckpt, map_location="cpu", weights_only=True)
+    last_hash = save_checkpoint(last_ckpt, model, checkpoint_role="last", **checkpoint_meta)
+    load_verified_checkpoint(last_ckpt, expected_sha256=last_hash)
+    best, _ = load_verified_checkpoint(best_ckpt, expected_sha256=best_hash)
+    if best["epoch"] != stopping.best_epoch or best["checkpoint_role"] != "best":
+        raise EvidenceError("Selected checkpoint mismatch")
     model.load_state_dict(best["model_state_dict"])
     model.eval()
     sample_masks, sample_targets, sample_stems = next(iter(val_loader))
@@ -612,8 +842,14 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "effective_config": effective,
         "num_train_samples": len(train_ds),
         "num_val_samples": len(val_ds),
-        "checkpoint_sha256": sha256_file(best_ckpt),
-        "last_checkpoint_sha256": sha256_file(last_ckpt),
+        "checkpoint_sha256": best_hash,
+        "checkpoint_size": best_size,
+        "last_checkpoint_sha256": last_hash,
+        "last_checkpoint_size": last_ckpt.stat().st_size,
+        "epoch_evidence_sha256": sha256_file(evidence_path),
+        "training_identity_sha256": identity,
+        "metric_precision": "fp64",
+        "selected_epoch_val_mse": history[stopping.best_epoch - 1]["val_mse"],
         "diagnostic_checkpoint": best_ckpt.name,
         "diagnostic_epoch": best["epoch"],
         "model": args.model,
@@ -650,8 +886,15 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "global_phase_invariance_diag": phase_diag,
         "history": history,
     }
+    if recorder:
+        summary["stability"] = dict(**recorder.close(), sha256=sha256_file(telemetry_path))
+    if exp6 and hasattr(model, "shared_init_summary"):
+        summary["shared_init"] = model.shared_init_summary
     metrics_path = out_dir / f"{args.model}_train_metrics.json"
-    metrics_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    write_artifact(metrics_path, summary)
+    publish_training_index(out_dir, args.model, provenance, summary)
+    if formal:
+        audit_training(out_dir, args.model, provenance, cfg, model_cfg, effective, (train_stems, val_stems))
     print(f"Saved metrics to {metrics_path} | best checkpoint: {best_ckpt} | params={n_params:,}")
     return summary
 

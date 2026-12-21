@@ -6,10 +6,10 @@ the experiment consuming it. No training is launched by importing this module.
 
 from __future__ import annotations
 
-import json
+import os
 import math
 import re
-import statistics
+from fractions import Fraction
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Tuple
@@ -17,11 +17,13 @@ from typing import Dict, List, NamedTuple, Tuple
 import torch
 
 from .graph_builder import PupilFrequencyGraph
-from .metrics import cross_family_donors
+from .audit_invariants import (
+    EPS, AuditSpec, EvidenceError, _checked, audit_report, exact_value, passes_ratio, require_paired_inputs,
+)
 from .models import build_model, count_parameters, resolve_model_config
 from .run_metadata import (
     ColabCase, _check_fields, effective_config_hash, input_hashes, read_manifest,
-    require_phase_c, sha256_file, validate_colab_report,
+    ENVIRONMENT, artifact_bytes, file_hashes, replay_orders, require_phase_c, strict_json as _json, validate_colab_report,
 )
 from .train import configured_manifests, effective_training_config, load_config
 
@@ -123,10 +125,10 @@ def _checkout_case(root: Path, spec: Spec, git_sha: str, plan_sha256: str) -> Ca
 
 
 def artifact_hashes(report: Path, model: str) -> Dict[str, str]:
-    paths = [report] + [report.with_name(f"{model}_{name}") for name in ("best.pt", "last.pt", "train_metrics.json")]
-    if any(p.is_symlink() or not p.is_file() for p in paths):
-        raise ValueError(f"Incomplete EXP-0005 artifacts in {report.parent}")
-    return {p.name: sha256_file(p) for p in paths}
+    return file_hashes([report] + [
+        report.with_name(f"{model}_{name}") for name in ("best.pt", "last.pt", "train_metrics.json")
+    ] + [report.with_name(name) for name in (
+        "epoch_evidence.jsonl", "training_artifacts.json", "diagnostics.json", "artifact_index.json")])
 
 
 def _finite(row: dict, fields: Tuple[str, ...]) -> None:
@@ -136,76 +138,88 @@ def _finite(row: dict, fields: Tuple[str, ...]) -> None:
             raise ValueError(f"Missing or non-finite EXP-0005 metric {field}")
 
 
-def _validate_scores(result: dict, case: Case) -> None:
-    rows = result.get("per_mask_metrics", [])
-    if tuple((row.get("stem"), row.get("family_id")) for row in rows) != case.test_keys:
-        raise ValueError("Evaluation masks do not match the frozen test split")
-    keys = ("mse", "nmse", "dc_mse", "ac_mse", "contour_iou")
-    for row in rows:
-        _finite(row, keys)
-        if (any(row[k] < 0 for k in keys) or row["contour_iou"] > 1
-                or abs(row["mse"] - row["dc_mse"] - row["ac_mse"]) > 1e-12):
-            raise ValueError("Invalid per-mask Parseval partition")
+def _verified_bytes(path, hashes):
+    return artifact_bytes(path, hashes[path.name])
+
+
+def _verified_inputs(result, case):
+    """A location is only a hint. Rehash the actual pilot before decoding test pairs."""
+    from scripts.pack_metalset_pilot import verify_local_pilot
+    from .dataset import MetalSetDataset
+    from .evaluate import split_inputs
+
+    location = os.environ.get("FDGNN_DATA_ROOT") or result.get("data_root")
+    if not location:
+        raise EvidenceError("Missing independent EXP-0005 data root")
+    root = Path(location)
+    data = case.config["data"]
+    path = Path(__file__).resolve().parents[2] / data["test_manifest"]
+    pilot = verify_local_pilot(root, path.parent)
+    _check_fields(pilot, {"payload_sha256": PAYLOAD_SHA256,
+                          "manifest_sha256": {f"pilot_{k}.csv": v for k, v in MANIFEST_SHA256.items()}},
+                  "current pilot")
+    ds = MetalSetDataset(path, root, target_channel=data["target_channel"], image_size=data["image_size"],
+                         resize_mode=data["resize_mode"], random_shift=False)
+    return split_inputs(ds, case.test_keys, "test", data["target_channel"])
+
+
+def _validate_scores(result: dict, case: Case) -> dict:
+    if result.get("audit_status") == "legacy_unverified" or "evidence_schema_version" not in result:
+        raise EvidenceError("legacy_unverified: display only, not reusable")
+    if result["evidence_schema_version"] != 2:
+        raise EvidenceError("Unknown evidence schema")
+    data = case.config["data"]
+    size = data["image_size"]
+    _check_fields(result, {"model": case.model, "image_size": size, "variant": case.context["variant"],
+                           "num_samples": case.test_samples}, "case scores")
+    if tuple((r.get("stem"), r.get("family_id")) for r in result["per_mask_metrics"]) != case.test_keys:
+        raise EvidenceError("Evaluation masks do not match the frozen test split")
+    frozen = _verified_inputs(result, case)
+    spec = AuditSpec("EXP-0005", "test", data["target_channel"], case.test_keys, (size, size), True,
+                     True, case.model == "c2_g0", frozen, case.config["graph"]["k_cut"], True)
+    scores = audit_report(result, spec)
+    if not scores["inputs_verified"]:
+        raise EvidenceError("Independent inputs required")
     m = result["metrics"]
-    _finite(m, keys + ("in_band_mse", "out_of_band_mse", "dc_mse_fraction", "parseval_error",
-                       "neg_fraction", "spectral_rel_l2", "sobel_grad_l1", "contour_mae",
-                       "max_hermitian_residual"))
     timings = m.get("latency_ms_per_img_by_batch", {})
     _finite(timings, ("1", "16"))
-    if (min(timings["1"], timings["16"]) <= 0 or timings["1"] != m["latency_ms_per_img"]
-            or not 0 <= m["neg_fraction"] <= 1 or not 0 <= m["contour_mae"] <= 1
-            or min(m["in_band_mse"], m["out_of_band_mse"], m["max_hermitian_residual"],
-                   result["shift_equivariance_diag"]["max_spatial_rel_l2"],
-                   result["global_phase_invariance_diag"]["max_phase_rel_l2"]) < 0):
-        raise ValueError("Invalid timing, symmetry or image diagnostics")
+    _finite(m, ("latency_ms_per_img", "peak_vram_mb"))
+    if min(timings["1"], timings["16"]) <= 0 or timings["1"] != m["latency_ms_per_img"] or m["peak_vram_mb"] < 0:
+        raise EvidenceError("Invalid timing or memory")
     _finite(m.get("radial_eq", {}), tuple(str(i) for i in range(33)))
-    _check_fields(result["shifted_test_metrics"], {"shift_yx": [5, -7]}, "shifted test")
-    for key in keys:
-        if not math.isclose(m[key], math.fsum(r[key] for r in rows) / len(rows), rel_tol=1e-6, abs_tol=1e-12):
-            raise ValueError(f"Inconsistent per-mask {key}")
-    nmse = [row["nmse"] for row in rows]
-    if (not math.isclose(m["nmse_std"], statistics.pstdev(nmse), abs_tol=1e-12)
-            or not math.isclose(m["nmse_median"], statistics.median(nmse), abs_tol=1e-12)):
-        raise ValueError("Inconsistent NMSE distribution")
-    if (abs(m["in_band_mse"] + m["out_of_band_mse"] - m["mse"]) > 1e-12
-            or m["dc_mse"] > m["in_band_mse"] + 1e-12
-            or (m["mse"] == 0 and m["dc_mse_fraction"] != 0)
-            or abs(m["mse"] * m["dc_mse_fraction"] - m["dc_mse"]) > 1e-12
-            or not 0 <= m["parseval_error"] <= 1e-12):
-        raise ValueError("Invalid spectral MSE partition")
-    stems, families = zip(*case.test_keys)
-    indices = cross_family_donors(stems, families)
-    diag = result["cross_mask_gm_shuffle_diag"]
-    _check_fields(diag, {
-        "num_samples": case.test_samples, "donor_by_stem": {s: stems[j] for s, j in zip(stems, indices)},
-        "unshuffled_nmse": m["nmse"], "unshuffled_mse": m["mse"],
-    }, "cross-family attribution")
-    _finite(diag, ("mean_abs_diff", "max_abs_diff", "mean_rel_l2", "shuffled_mse", "shuffled_nmse",
-                   "delta_nmse_on_shuffle", "rel_nmse_degradation"))
-    delta = diag["shuffled_nmse"] - m["nmse"]
-    gm = result["gm_collapse_diag"]
-    _finite(gm, ("gm_mean_l2_norm", "gm_inter_mask_std_l2", "gm_collapse_ratio"))
-    if (not 0 <= diag["mean_abs_diff"] <= diag["max_abs_diff"]
-            or min(diag["mean_rel_l2"], diag["shuffled_nmse"], diag["shuffled_mse"],
-                   gm["gm_inter_mask_std_l2"], gm["gm_mean_l2_norm"]) < 0
-            or not math.isclose(delta, diag["delta_nmse_on_shuffle"], abs_tol=1e-15)
-            or not math.isclose(delta / (m["nmse"] + 1e-12), diag["rel_nmse_degradation"], abs_tol=1e-15)
-            or not math.isclose(gm["gm_inter_mask_std_l2"] / (gm["gm_mean_l2_norm"] + 1e-12),
-                                gm["gm_collapse_ratio"], abs_tol=1e-15)):
-        raise ValueError("Inconsistent shuffle or collapse statistics")
+    return scores
 
 
-def validate_report(path: Path, case: Case) -> dict:
-    """Verify actual weights, training history, case identity and full-set scores on every reuse."""
-    result = validate_colab_report(path, case)
-    hashes = artifact_hashes(path, case.model)
+def _orders(case):
+    """Replay the frozen sampler without opening images or training a model."""
+    data, settings = case.config["data"], case.config["train"]
+    path = Path(__file__).resolve().parents[2] / data["train_manifest"]
+    stems = tuple(r["stem"] for r in read_manifest(path)[0])
+    return replay_orders(stems, settings, settings["epochs"])
+
+
+@_checked
+def _check_event(events, case, hashes):
+    if [e["state"] for e in events] != ["running", "completed"] or events[-1]["sha256"] != hashes:
+        raise EvidenceError("Invalid completion event")
+    for event in events:
+        _check_fields(event, {"run_id": case.run_id, "identity": case.provenance}, "completion event")
+
+
+@_checked
+def validate_report(path: Path, case: Case, *, require_completed=False) -> dict:
+    """A running ledger permits pre-completion validation only. Reuse requires completion."""
+    result = _json(artifact_bytes(path))
     _check_fields(result, {"cache_resized_in_ram": True, "cache_mb": 25.0}, path.name)
     _validate_scores(result, case)
+    checked, log, saved, hashes = validate_colab_report(path, case, return_bundle=True)
+    if checked != result:
+        raise EvidenceError("Report changed during validation")
     train_path = path.with_name(f"{case.model}_train_metrics.json")
-    log = json.loads(train_path.read_text(encoding="utf-8"))
     effective = effective_training_config(case.config, case.model_cfg, model_name=case.model)
     last = path.with_name(f"{case.model}_last.pt")
     _check_fields(log, {
+        "checkpoint_sha256": hashes[f"{case.model}_best.pt"],
         "effective_config": effective, "cache_resized_in_ram": True, "cache_mb": 150.0, "effective_num_workers": 0,
         "num_train_samples": 1000, "num_val_samples": 200, "epochs_completed": 50,
         "early_stop_enabled": False, "early_stopped": False, "last_checkpoint_sha256": hashes[last.name],
@@ -215,50 +229,40 @@ def validate_report(path: Path, case: Case) -> dict:
         _finite(data, ("cache_build_sec", "total_wall_sec"))
         if data["cache_build_sec"] < 0 or data["total_wall_sec"] <= 0:
             raise ValueError("Invalid cache or run timing")
-    environment = ("python_version", "torch_version", "cuda_version", "gpu_name")
+    environment = ENVIRONMENT
     if any(not result.get(k) for k in environment) or "L4" not in result["gpu_name"].split():
         raise ValueError("Missing EXP-0005 L4 environment")
     _check_fields(log, {k: result[k] for k in environment}, "train/evaluation environment")
     _finite(log, ("peak_vram_mb",))
+    if log["peak_vram_mb"] < 0:
+        raise EvidenceError("Invalid training memory")
     history = log["history"]
-    if [row["epoch"] for row in history] != list(range(1, 51)):
-        raise ValueError("Incomplete EXP-0005 epoch history")
-    for row in history:
-        _finite(row, ("train_loss", "val_nmse", "lr_used"))
-        expected_lr = effective["train"]["lr"] * (1 + math.cos(math.pi * (row["epoch"] - 1) / len(history))) / 2
-        if not math.isclose(row["lr_used"], expected_lr, abs_tol=1e-15):
-            raise ValueError("Inconsistent EXP-0005 cosine schedule")
-        if case.model_cfg["resist_head_type"] != "none":
-            _finite(row, ("resist_head_lr",))
-            if not math.isclose(row["resist_head_lr"], expected_lr * effective["train"]["resist_head_lr_mult"],
-                                abs_tol=1e-15):
-                raise ValueError("Inconsistent resist head learning rate")
-        if not re.fullmatch(r"[0-9a-f]{64}", row["epoch_order_sha256"]):
-            raise ValueError("Invalid sample-order hash")
-        if case.model_cfg["resist_head_type"] == "anchored_sigmoid":
+    best = history[log["best_epoch"] - 1]
+    if case.model_cfg["resist_head_type"] == "anchored_sigmoid":
+        for row in history:
             _finite(row["resist_head"], ("scale", "bias", "zero_response"))
-    best = min(history, key=lambda row: row["val_nmse"])
-    _check_fields(log, {"best_epoch": best["epoch"], "best_val_nmse": best["val_nmse"]}, "selection")
     with torch.random.fork_rng(devices=[]):
         model = build_model(case.model, PupilFrequencyGraph(128, 16), case.model_cfg)
     _check_fields(result, {"num_parameters": count_parameters(model)}, path.name)
-    for checkpoint, epoch in ((last, 50), (path.with_name(f"{case.model}_best.pt"), log["best_epoch"])):
-        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        _check_fields(saved, {
-            "model_name": case.model, "model_cfg": case.model_cfg, "config": case.config,
-            "effective_config": effective, "epoch": epoch,
-        }, checkpoint.name)
-        _check_fields(saved["provenance"], case.provenance, checkpoint.name)
-        _check_fields(saved.get("val_metrics"), {"nmse": history[epoch - 1]["val_nmse"]}, checkpoint.name)
-        model.load_state_dict(saved["model_state_dict"], strict=True)
-        if not all(torch.isfinite(p).all() for p in model.parameters()):
-            raise ValueError(f"Non-finite weights in {checkpoint.name}")
+    for role, epoch in (("last", 50), ("best", log["best_epoch"])):
+        model.load_state_dict(saved[role]["model_state_dict"], strict=True)
         if case.model_cfg["resist_head_type"] == "anchored_sigmoid":
             head = model.resist_head
             _check_fields(history[epoch - 1]["resist_head"], {
                 "scale": head.scale.item(), "bias": head.bias.item(), "zero_response": head(torch.zeros(1)).item(),
-            }, checkpoint.name)
+            }, role)
+    ledger = path.with_name("events.jsonl")
+    events = [_json(line) for line in artifact_bytes(ledger).splitlines()]
+    _check_fields(events[0], {"state": "running", "run_id": case.run_id, "identity": case.provenance}, "run event")
+    _check_fields(events[0]["environment"], {k: result[k] for k in environment}, "run environment")
+    pending = len(events) == 1
+    if require_completed or not pending:
+        _check_event(events, case, hashes)
+    if artifact_hashes(path, case.model) != hashes:
+        raise EvidenceError("Artifacts changed during validation")
     return {
+        "audit_status": "pending_completion" if pending else "verified_v2",
+        "report_path": str(path.resolve()), "events": events,
         "run_id": case.run_id, "result": result, "sha256": hashes,
         "training": {k: log[k] for k in ("best_epoch", "best_val_nmse", "peak_vram_mb", "cache_mb",
                                          "cache_build_sec", "total_wall_sec", "effective_config")},
@@ -267,11 +271,23 @@ def validate_report(path: Path, case: Case) -> dict:
     }
 
 
+def _recheck_record(record, case):
+    actual = validate_report(Path(record["report_path"]), case, require_completed=True)
+    _check_fields(record, actual, "matrix artifact replay")
+
+
+@_checked
 def comparison(records: List[dict]) -> dict:
     """Single-seed screening only. Require a complete, aligned matrix before comparing."""
     results = [r["result"] for r in records]
     if [r["variant"] for r in results] != [s.variant for s in MATRIX]:
         raise ValueError("Missing, duplicate or reordered EXP-0005 run")
+    if all("evidence_schema_version" not in r for r in results):
+        if any("audit_status" in record or "sample_set_sha256" in record["result"] for record in records):
+            raise EvidenceError("Missing schema version in audited evidence")
+        return {"audit_status": "legacy_unverified", "rows": [
+            {"Case": r["variant"], "metrics": r["metrics"], "Validity": None} for r in results],
+            "checks": {"validity": None}, "paired": [], "interpretation": "legacy_unverified"}
     for key in ("git_sha", "plan_sha256", "payload_sha256", "seed", "rng_protocol", "python_version",
                 "torch_version", "cuda_version", "gpu_name", "manifest_sha256"):
         if any(r[key] != results[0][key] for r in results):
@@ -279,51 +295,74 @@ def comparison(records: List[dict]) -> dict:
     if any(r["epoch_order_sha256"] != records[0]["epoch_order_sha256"] for r in records):
         raise ValueError("Unequal training sample orders across variants")
 
+    root = Path(__file__).resolve().parents[2]
+    canonical = []
+    for spec, record, r in zip(MATRIX, records, results):
+        case = _checkout_case(root, spec, r["git_sha"], r["plan_sha256"])
+        _check_fields(r, case.provenance, "matrix provenance")
+        _check_fields(record, {"run_id": case.run_id, "audit_status": "verified_v2"}, "matrix record")
+        effective = effective_training_config(case.config, case.model_cfg, model_name=case.model)
+        _check_fields(record["training"], {"effective_config": effective}, "matrix configuration")
+        _recheck_record(record, case)
+        if record["epoch_order_sha256"] != _orders(case):
+            raise EvidenceError("Invalid matrix sampler sequence")
+        canonical.append(_validate_scores(r, case))
+    require_paired_inputs(results)
+    exact = [{key: exact_value(v) for key, v in c["exact"].items()} for c in canonical]
     rows = []
-    for record, r in zip(records, results):
-        m, shuffle = r["metrics"], r["cross_mask_gm_shuffle_diag"]
+    for record, r, c in zip(records, results, canonical):
+        m, shuffle = c["metrics"], r["cross_mask_gm_shuffle_diag"]
+        timing = r["metrics"]
         shift = r["shift_equivariance_diag"]["max_spatial_rel_l2"]
         phase = r["global_phase_invariance_diag"]["max_phase_rel_l2"]
         rows.append({
             "Case": r["variant"], "Params": r["num_parameters"], "MSE": m["mse"], "NMSE": m["nmse"],
-            "Shifted NMSE": r["shifted_test_metrics"]["nmse"], "SSIM": m["ssim"], "IoU": m["contour_iou"],
+            "Shifted NMSE": c["shifted_test_metrics"]["nmse"], "SSIM": m["ssim"], "IoU": m["contour_iou"],
             "DC/MSE": m["dc_mse_fraction"], "AC": m["ac_mse"], "In": m["in_band_mse"],
             "Out": m["out_of_band_mse"], "ShiftErr": shift, "PhaseErr": phase,
             "Shuffle delta": shuffle["delta_nmse_on_shuffle"], "Shuffle rel": shuffle["rel_nmse_degradation"],
             "GM ratio": r["gm_collapse_diag"]["gm_collapse_ratio"],
-            "Train MiB": record["training"]["peak_vram_mb"], "Eval MiB": m["peak_vram_mb"],
-            "B1 ms/img": m["latency_ms_per_img_by_batch"]["1"], "B16 ms/img": m["latency_ms_per_img_by_batch"]["16"],
+            "Train MiB": record["training"]["peak_vram_mb"], "Eval MiB": timing["peak_vram_mb"],
+            "B1 ms/img": timing["latency_ms_per_img_by_batch"]["1"],
+            "B16 ms/img": timing["latency_ms_per_img_by_batch"]["16"],
             "Train s": record["training"]["total_wall_sec"], "Eval s": r["total_wall_sec"],
-            "Validity": max(shift, phase) < 1e-6 and m["neg_fraction"] == 0 and m["parseval_error"] <= 1e-12,
+            "Validity": c["symmetry_passed"] and c["nonnegative"],
         })
 
-    def active(row: dict) -> bool:
-        return row["GM ratio"] >= 1e-3 and row["Shuffle rel"] >= 0.01
+    def active(index):
+        gm = results[index]["gm_collapse_diag"]
+        m = Fraction.from_float(float(gm["gm_mean_l2_norm"]))
+        std = Fraction.from_float(float(gm["gm_inter_mask_std_l2"]))
+        degradation = exact_value(results[index]["cross_mask_gm_shuffle_diag"]["exact_degradation"])
+        return std * 1000 >= m + EPS and degradation >= Fraction("0.01")
 
-    def paired(treatment: int, control: int) -> dict:
+    def paired(treatment, control):
         a, b = results[treatment], results[control]
-        pairs = list(zip(a["per_mask_metrics"], b["per_mask_metrics"]))
-        if any((x["stem"], x["family_id"]) != (y["stem"], y["family_id"]) for x, y in pairs):
-            raise ValueError("Unpaired test masks")
-        gaps = [x["nmse"] - y["nmse"] for x, y in pairs]
-        return {"treatment": a["variant"], "control": b["variant"], "n": len(gaps),
-                "mean_delta_nmse": math.fsum(gaps) / len(gaps), "wins": sum(g < 0 for g in gaps)}
 
-    g0, g2, film, anchor, cnn, constant, joint = rows
-    for i in (0, 5):
-        rows[i]["Validity"] &= (rows[i]["GM ratio"] <= 1e-12
-                                and results[i]["cross_mask_gm_shuffle_diag"]["max_abs_diff"] <= 1e-7)
+        def score(row):
+            return (Fraction.from_float(row["squared_error_sum_fp64"])
+                    / (Fraction.from_float(row["target_energy_fp64"]) + EPS))
+        gaps = [score(x) - score(y) for x, y in zip(a["per_mask_metrics"], b["per_mask_metrics"])]
+        return {"treatment": a["variant"], "control": b["variant"], "n": len(gaps),
+                "mean_delta_nmse": float(sum(gaps) / len(gaps)), "wins": sum(g < 0 for g in gaps)}
+
+    g0, g2, film, anchor, cnn, constant, joint = [r["nmse"] for r in exact]
+    iou = Fraction("0.9059")
+    baseline = Fraction("0.065560")
     gates = {
         "validity": all(r["Validity"] for r in rows),
-        "T2_G2_attribution": g2["NMSE"] <= 0.95 * g0["NMSE"] and active(g2),
-        "T2_FiLM": (film["NMSE"] <= 0.95 * min(g2["NMSE"], g0["NMSE"])
-                    and film["NMSE"] < 0.000154 and active(film)),
-        "T1_A": (anchor["NMSE"] <= 0.9 * 0.065560 and anchor["IoU"] >= 0.9059
-                 and anchor["DC/MSE"] <= 0.2 and records[3]["best_scalar_head"]["zero_response"] == 0),
-        "T1_B": (cnn["NMSE"] <= 0.9 * min(anchor["NMSE"], 0.065560)
-                 and cnn["IoU"] >= 0.9059 and cnn["Out"] < anchor["Out"]),
-        "T1_B_attribution": cnn["NMSE"] <= 0.95 * constant["NMSE"] and active(cnn),
-        "T1_C": (joint["NMSE"] <= 0.95 * cnn["NMSE"] and joint["IoU"] >= cnn["IoU"] and active(joint)),
+        "T2_G2_attribution": passes_ratio(g2, g0, 95, 100) and active(1),
+        "T2_FiLM": (passes_ratio(film, min(g2, g0), 95, 100)
+                    and film < Fraction("0.000154") and active(2)),
+        "T1_A": (passes_ratio(anchor, baseline, 9, 10) and exact[3]["contour_iou"] >= iou
+                 and exact[3]["dc_mse_fraction"] <= Fraction("0.2")
+                 and records[3]["best_scalar_head"]["zero_response"] == 0),
+        "T1_B": (passes_ratio(cnn, min(anchor, baseline), 9, 10)
+                 and exact[4]["contour_iou"] >= iou
+                 and exact[4]["out_of_band_mse"] < exact[3]["out_of_band_mse"]),
+        "T1_B_attribution": passes_ratio(cnn, constant, 95, 100) and active(4),
+        "T1_C": (passes_ratio(joint, cnn, 95, 100) and exact[6]["contour_iou"] >= exact[4]["contour_iou"]
+                 and active(6)),
     }
     if not gates["validity"]:
         # A failed common gate leaves the accuracy comparisons descriptive only.
@@ -333,3 +372,13 @@ def comparison(records: List[dict]) -> dict:
         "paired": [paired(i, j) for i, j in ((1, 0), (2, 1), (2, 0), (4, 3), (4, 5), (6, 4))],
         "interpretation": "single-seed screening" if gates["validity"] else "invalid or inconclusive",
     }
+
+
+def summarize(records: List[dict]) -> dict:
+    """Reporting boundary. Invalid evidence never becomes a failed benefit test."""
+    try:
+        return comparison(records)
+    except EvidenceError as exc:
+        benefits = ("T2_G2_attribution", "T2_FiLM", "T1_A", "T1_B", "T1_B_attribution", "T1_C")
+        return {"checks": {"validity": False, **dict.fromkeys(benefits)}, "failure_reason": str(exc),
+                "rows": [], "paired": [], "interpretation": "invalid evidence"}

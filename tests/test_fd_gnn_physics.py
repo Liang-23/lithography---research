@@ -20,6 +20,7 @@ import tempfile
 import traceback
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import Callable, List, Tuple
 from unittest import SkipTest, TestCase, mock
@@ -614,6 +615,7 @@ def test_8_early_stopping_and_smoke() -> None:
 
 def _check_sample_statistics(metrics: dict, pred: torch.Tensor, target: torch.Tensor) -> None:
     """Reference each image separately, independent of loader batch boundaries."""
+    pred, target = pred.double(), target.double()
     errors = (pred - target).square()
     reference = {
         "mse": errors.mean(dim=(-2, -1)).tolist(),
@@ -678,12 +680,22 @@ def test_9_weights_only_and_evaluation() -> None:
         assert result["metrics"]["latency_ms_per_img_by_batch"]["1"] > 0
 
 
+class FrozenPilotIntegration(TestCase):
+    """Explicit integration test, independent of synthetic Gate 0."""
+
+    def test_frozen_pilot(self):
+        if os.environ.get("FDGNN_FROZEN_INTEGRATION") != "1":
+            self.skipTest("Frozen manifest integration is opt-in.")
+        frozen, names = pack.read_pilot_manifests()
+        self.assertEqual(frozen["split_counts"], {"train": 1000, "val": 200, "test": 200})
+        self.assertEqual(frozen["cross_split_family_overlap"], 0)
+        self.assertEqual(frozen["cross_split_stem_overlap"], 0)
+        self.assertEqual(len(names), 5600)
+        self.assertEqual(len(set(names)), 5600)
+
+
 def test_10_pack_and_extract_pilot() -> None:
-    """Verify the frozen CSV inventory and round-trip a miniature, uncompressed pilot."""
-    frozen, names = pack.read_pilot_manifests()
-    assert frozen["split_counts"] == {"train": 1000, "val": 200, "test": 200}
-    assert frozen["cross_split_family_overlap"] == frozen["cross_split_stem_overlap"] == 0
-    assert len(names) == len(set(names)) == 5600
+    """Round-trip a miniature, uncompressed pilot."""
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pack, "SPLIT_SIZES", _SYNTHETIC_SPLITS):
         root, manifests, _ = _synthetic_pilot(Path(tmp))
         archive = Path(tmp) / "pilot.tar"
@@ -796,6 +808,73 @@ def test_12_colab_notebook_structure() -> None:
         assert all(token in source for token in tokens), tokens
 
 
+def _fixture_training(folder, model, cfg, model_cfg, provenance, common, stems, cache):
+    """Build a deterministic, indexed runner fixture without optimizing any weights."""
+    name = common["model"]
+    effective = metadata.expected_training_config(cfg, model_cfg, name, cache=cache)
+    settings = effective["train"]
+    train_stems, val_stems = stems
+    epochs = settings["epochs"]
+    pixels = cfg["data"]["image_size"] ** 2
+    identity = metadata.training_identity(name, provenance, effective)
+    metadata.start_ledger(folder, name, provenance, identity)
+    best, last = [folder / f"{name}_{role}.pt" for role in ("best", "last")]
+    key = Fraction(10**12, 10**12 + 1)
+    val = dict(nmse=float(key), mse=1 / pixels, selection_numerator=str(key.numerator),
+               selection_denominator=str(key.denominator))
+    for role, path, epoch in (("best", best, 1), ("last", last, epochs)):
+        train.save_checkpoint(path, model, checkpoint_role=role, model_name=name, config=cfg,
+                              model_cfg=model_cfg, provenance=provenance, epoch=epoch,
+                              effective_config=effective, val_metrics=val)
+    digest = metadata.sha256_file(best)
+    evidence = metadata.artifact_path(folder, name, provenance, "epoch_evidence.jsonl")
+    sampler = torch.utils.data.RandomSampler(train_stems, generator=torch.Generator().manual_seed(settings["seed"]))
+
+    def observed(items):
+        return [dict(stem=s, squared_error_sum_fp64=1., target_energy_fp64=1.,
+                     squared_error_sum_fp64_hex=1.0.hex(), target_energy_fp64_hex=1.0.hex()) for s in items]
+
+    history = []
+    with evidence.open("wb") as stream:
+        for epoch in range(1, epochs + 1):
+            order = [train_stems[i] for i in sampler]
+            subset = dict(epoch=epoch, train_order=order, train_rows=observed(order), val_rows=observed(val_stems))
+            if epoch == 1:
+                subset["best_update"] = dict(epoch=1, sha256=digest, size=best.stat().st_size,
+                                             numerator=str(key.numerator), denominator=str(key.denominator),
+                                             identity_sha256=identity)
+            stream.write((json.dumps(subset) + "\n").encode())
+            lr = settings["lr"] * (1 + math.cos(math.pi * (epoch - 1) / epochs)) / 2
+            row = dict(epoch=epoch, train_loss=0.1, train_mse=1 / pixels, train_nmse=float(key), lr_used=lr, lr=lr,
+                       resist_head_lr=lr * settings.get("resist_head_lr_mult", 1.),
+                       **{"val_" + k: v for k, v in val.items()},
+                       **train.require_epoch_coverage(order, train_stems, split="train"),
+                       **train.require_epoch_coverage(list(val_stems), val_stems, split="val"))
+            if model_cfg.get("resist_head_type") == "anchored_sigmoid":
+                row["resist_head"] = dict(scale=15.0, bias=-6.0, zero_response=0.0)
+            history.append(row)
+    log = dict(**common, train_amp=True, selection_precision="fp32", metric_precision="fp64", smoke_test=False,
+               checkpoint_sha256=digest, checkpoint_size=best.stat().st_size, last_checkpoint_size=last.stat().st_size,
+               last_checkpoint_sha256=metadata.sha256_file(last), training_identity_sha256=identity,
+               epoch_evidence_sha256=metadata.sha256_file(evidence), diagnostic_checkpoint=best.name,
+               best_epoch=1, best_val_nmse=float(key), diagnostic_epoch=1, best_val_mse=1 / pixels,
+               selected_epoch_val_mse=1 / pixels, cache_mb=150., cache_build_sec=0.01, total_wall_sec=1.,
+               effective_num_workers=0, peak_vram_mb=123, num_train_samples=len(train_stems),
+               num_val_samples=len(val_stems), epochs_completed=epochs, history=history, final_val_metrics=history[-1],
+               effective_config=effective, early_stop_enabled=settings["early_stop"], early_stopped=False)
+    metadata.write_artifact(folder / f"{name}_train_metrics.json", log)
+    metadata.publish_training_index(folder, name, provenance, log)
+
+
+def _fixture_evaluation(path, report, provenance):
+    index = metadata.artifact_path(path.parent, report["model"], provenance, "training_artifacts.json")
+    manifest = json.loads(index.read_bytes())
+    log = json.loads(path.with_name(report["model"] + "_train_metrics.json").read_bytes())
+    report.update(training_identity_sha256=manifest["identity_sha256"], checkpoint_epoch=log["best_epoch"],
+                  training_cache_resized_in_ram=log["cache_resized_in_ram"])
+    metadata.publish_evaluation(path, report, {**manifest["sha256"], index.name: metadata.sha256_file(index)})
+
+
 @contextmanager
 def _colab_fixture():
     """Execute runner cells against temporary files and mock both Phase C commands."""
@@ -826,13 +905,9 @@ def _colab_fixture():
             "num_parameters": 123,
         }
         if module is train:
-            ckpt = Path(args.output_dir) / f"{args.model}_best.pt"
-            train.save_checkpoint(ckpt, torch.nn.Linear(1, 1), model_name=args.model, config=cfg,
-                                  model_cfg=model_cfg, provenance=provenance, epoch=1)
-            metrics = {**common, "seed": cfg["train"]["seed"], "smoke_test": args.smoke_test,
-                       "train_amp": args.amp, "selection_precision": "fp32",
-                       "checkpoint_sha256": metadata.sha256_file(ckpt), "best_epoch": 1}
-            ckpt.with_name(f"{args.model}_train_metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+            _fixture_training(Path(args.output_dir), torch.nn.Linear(1, 1), cfg, model_cfg, provenance,
+                              dict(common, cache_resized_in_ram=args.cache_resized_in_ram),
+                              metadata.frozen_stems(splits, provenance), args.cache_resized_in_ram)
         else:
             coverage = {"num_samples": _SYNTHETIC_SPLITS["test"], "worst_stem": "cell3"}
             report = {
@@ -849,7 +924,7 @@ def _colab_fixture():
                 report["w3_sparse_diagnostic"] = {**coverage, "sparse_neg_fraction": 0.125}
             if args.model in ("c2_g1", "c2_g2"):
                 report["cross_mask_gm_shuffle_diag"] = {"mean_abs_diff": 0.015}
-            Path(args.out_json).write_text(json.dumps(report), encoding="utf-8")
+            _fixture_evaluation(Path(args.out_json), report, provenance)
 
     sha = "a" * 40
 
@@ -870,6 +945,7 @@ def _colab_fixture():
         (base / "configs").mkdir()
         for name in ("exp0004_pilot_128.yaml", "exp0004_w5_resist_probe.yaml"):
             cfg = load_config(REPO_ROOT / "configs" / name)
+            cfg["train"]["epochs"] = 1
             for split in _SYNTHETIC_SPLITS:
                 cfg["data"][f"{split}_manifest"] = str(manifests / f"pilot_{split}.csv")
             (base / "configs" / name).write_text(json.dumps(cfg), encoding="utf-8")
@@ -1189,11 +1265,18 @@ def test_18_nonfinite_symmetry_diagnostics() -> None:
                         diagnostic(model, masks, transforms)
                 assert model.training, "diagnostic did not restore training mode after failure"
 
-    # Norm overflow on a finite reference must not masquerade as zero relative error.
+    # FP32 overflow is avoided, genuine FP64 norm overflow must still fail.
     with mock.patch.object(model, "forward", return_value=torch.full_like(masks, 1e30)):
+        assert shift_equivariance_error(model, masks, shifts)["max_spatial_rel_l2"] == 0
+    with mock.patch.object(model, "forward", return_value=torch.full_like(masks.double(), 1e200)):
         with TestCase().assertRaisesRegex(ValueError, "Non-finite.*relative L2"):
             shift_equivariance_error(model, masks, shifts)
 
+    assert model.training
+    for diagnostic in (shift_equivariance_error, global_phase_invariance_error):
+        with TestCase().assertRaises(ValueError):
+            diagnostic(model, masks, ())
+        assert model.training
     # Even a model that ignores its input must not let a bad phase pass.
     with TestCase().assertRaisesRegex(ValueError, "Non-finite.*phase"):
         global_phase_invariance_error(model, masks, (0.5, math.nan, 1.5))
@@ -1244,7 +1327,7 @@ def test_20_no_sample_broadcast() -> None:
 
     class Single(torch.nn.Module):
         def forward(self, masks):
-            return masks[:1]
+            return masks[:1] if len(masks) > 1 else masks[:0]
 
     for diagnostic in (shift_equivariance_error, global_phase_invariance_error):
         with TestCase().assertRaisesRegex(ValueError, "shape"):
@@ -1285,7 +1368,12 @@ def test_21_streamed_diagnostics() -> None:
     masks = torch.ones(6, 16, 16)
     masks[-1].zero_()
     masks[-1, 0, 0] = 1
-    dataset = [(m, m, f"mask{i}") for i, m in enumerate(masks)]
+    class Samples(list):
+        @property
+        def records(self):
+            return [dict(stem=s, family_id=s) for _, _, s in self]
+
+    dataset = Samples((m, m, f"mask{i}") for i, m in enumerate(masks))
     spectrum = mask_to_spectrum(masks)
     c2 = graph.compute_c2_diagnostics(graph.extract_active_spectrum(spectrum), spectrum)
     sparse = evaluate.run_w3_sparse_diagnostic(model, graph, masks)
@@ -1299,7 +1387,7 @@ def test_21_streamed_diagnostics() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root, _, config = _synthetic_pilot(Path(tmp))
         reports = []
-        for samples, size in ((dataset, "5"), (dataset[::-1], "2")):
+        for samples, size in ((dataset, "5"), (Samples(dataset[::-1]), "2")):
             args = evaluate.build_argparser().parse_args([
                 "--config", str(config), "--data-root", str(root), "--device", "cpu", "--model", "b0",
                 "--batch-size", size, "--w3-sparse-diagnostic", "--out-json", str(Path(tmp) / "eval.json"),
@@ -1354,7 +1442,10 @@ def test_22_sampler_and_best_checkpoint() -> None:
             "--config", str(config), "--data-root", str(root), "--model", "b0", "--device", "cpu",
             "--smoke-test", "--output-dir", tmp, "--lr", "0.01", "--batch-size", "4",
         ])
-        scores = [dict(mse=1., nmse=v, ssim=0.) for v in (0.1, 0.2)]
+        # Force an exact minimum on epoch 1 while retaining full per-image evidence.
+        scores = [train.evaluate_epoch(torch.nn.Identity(), [(samples[0][0][None] + d, samples[0][1][None],
+                                                                [samples[0][2]])], torch.device("cpu"))
+                  for d in (0.125, 0.25)]
         with mock.patch.object(train, "MetalSetDataset", side_effect=[samples, samples[:1]]), \
                 mock.patch.object(train, "evaluate_epoch", side_effect=scores), \
                 mock.patch.object(train, "shift_equivariance_error", side_effect=snapshot), \
@@ -1363,6 +1454,9 @@ def test_22_sampler_and_best_checkpoint() -> None:
         history = report["history"]
         assert [r["epoch_order_sha256"] for r in history] == [order_hash(order) for order in orders[0][:2]]
         assert [r["lr_used"] for r in history] == [0.01, 0.005]
+        assert all((r["train_num_samples"], r["train_unique_stems"], r["val_num_samples"]) == (9, 9, 1)
+                   for r in history)
+        assert report["epoch_evidence_sha256"] == metadata.sha256_file(Path(tmp) / "epoch_evidence.jsonl")
         assert all(row["lr"] == row["lr_used"] for row in history)
         best = torch.load(Path(tmp) / "b0_best.pt", map_location="cpu", weights_only=True)
         last = torch.load(Path(tmp) / "b0_last.pt", map_location="cpu", weights_only=True)
@@ -1370,6 +1464,8 @@ def test_22_sampler_and_best_checkpoint() -> None:
         assert report["diagnostic_checkpoint"] == "b0_best.pt"
         assert report["last_checkpoint_sha256"] == metadata.sha256_file(Path(tmp) / "b0_last.pt")
         selected = best["model_state_dict"]["b_real"]
+        assert selected.dtype == torch.float32
+        assert metrics.per_mask_error_evidence(samples[0][0], samples[0][1])["mse"].dtype == torch.float64
         assert not torch.equal(selected, last["model_state_dict"]["b_real"])
         assert len(observed) == 2 and all(torch.equal(t, selected) for t in observed)
 
@@ -1438,7 +1534,11 @@ def test_24_selection_precision() -> None:
         with mock.patch.object(train, "evaluate_epoch", side_effect=probe):
             train.train_from_args(args)
         assert dtypes == [torch.float32]
+        batch = torch.rand(2, 8, 8)
+        assert evaluate._per_sample(batch, batch).dtype == torch.float64
+        assert mse(batch, batch).dtype == torch.float32
         report = json.loads((Path(tmp) / "direct_cnn_train_metrics.json").read_text(encoding="utf-8"))
+        assert report["metric_precision"] == "fp64"
         assert report["train_amp"] is False  # Actual CPU mode, despite --amp.
         assert report["selection_precision"] == report["evaluation_precision"] == "fp32"
         assert report["direct_cnn_activation"] == "softplus" and report["resist_sigmoid_head"] is False
@@ -1530,7 +1630,22 @@ def test_27_ram_cache_training() -> None:
             assert (report["cache_build_sec"] > 0) is enabled
             reports.append(report)
 
+        evidence = []
+        for use_cache in (False, True):
+            ds = MetalSetDataset(cfg["data"]["test_manifest"], root, image_size=12, target_channel="resist",
+                                 cache_in_ram=use_cache)
+            keys = tuple((r["stem"], r["family_id"]) for r in ds.records)
+            evidence.append(evaluate.split_inputs(ds, keys, "test", "resist"))
+            for mask, target, _ in ds:
+                assert mask.dtype == target.dtype == torch.float32
+                assert nmse(mask, target).dtype == torch.float64
+        assert evidence[0] == evidence[1]
         live, cached = reports
+        def observations(folder):
+            return [json.loads(line) for line in (Path(tmp) / folder / "epoch_evidence.jsonl").read_bytes().splitlines()]
+        for left, right in zip(observations("live"), observations("cached")):
+            for key in ("train_order", "train_rows", "val_rows"):
+                assert left[key] == right[key]
         for key in ("config_sha256", "manifest_sha256", "seed", "best_epoch", "best_val_nmse", "best_val_mse"):
             assert cached[key] == live[key], key
         assert len(live["history"]) == len(cached["history"]) == 2
@@ -1630,4 +1745,7 @@ def _run_all() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_run_all())
+    torch.set_num_threads(min(2, torch.get_num_threads()))
+    # Standalone synthetic runs never query the host checkout.
+    with mock.patch.object(metadata, "_git", return_value=""):
+        raise SystemExit(_run_all())

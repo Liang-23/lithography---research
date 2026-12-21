@@ -13,9 +13,12 @@ Usage example:
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import math
 import statistics
+import struct
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -23,19 +26,23 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch.utils.data import DataLoader
 
+from .audit_invariants import (
+    AuditSpec, BASE, BANDS, EvidenceError, SHUFFLE_BASE, _checked, add_hex, audit_report, canonical_scores,
+    input_digests, prefixed, shuffle_summary,
+)
 from .dataset import MetalSetDataset, build_ram_cache
 from .fft_ops import SparsePairRenderer, mask_to_spectrum
 from .graph_builder import PupilFrequencyGraph
 from .metrics import (
-    contour_iou_per_mask,
+    _require_finite,
+    contour_counts_per_mask,
     cross_family_donors,
-    diff_freq_error,
     difference_set_mask,
     edge_contour_error,
     global_phase_invariance_error,
-    gm_collapse_metrics,
-    mse,
-    nmse,
+    per_mask_error_evidence,
+    spectral_rel_l2,
+    spectral_ring_evidence,
     physical_validity_diagnostics,
     require_same_shape,
     shift_equivariance_error,
@@ -45,9 +52,14 @@ from .metrics import (
 )
 from .models import (
     DIRECT_CNN_ACTIVATIONS, MODEL_NAMES, RESIST_HEAD_TYPES, FDGNNModel, build_model, count_parameters,
-    resolve_model_config, resolve_resist_head_type,
+    resolve_exp0006_model_config, resolve_model_config, resolve_resist_head_type,
 )
-from .run_metadata import _check_fields, effective_config_hash, run_metadata, sha256_file
+from .run_metadata import (
+    colab_context,
+    _check_fields, artifact_bytes, audit_evaluation, audit_training, effective_config_hash,
+    expected_training_config, frozen_stems, load_verified_checkpoint, publish_evaluation, read_manifest,
+    run_metadata, strict_json,
+)
 from .train import configured_manifests, effective_training_config, load_config, resolve_device
 
 
@@ -55,9 +67,8 @@ TEST_SHIFT_YX = (5, -7)
 
 
 def _per_sample(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return torch.stack(
-        [metric(pred, target, per_sample=True) for metric in (mse, nmse, ssim)], dim=1
-    )
+    evidence = per_mask_error_evidence(pred, target)
+    return torch.stack([evidence["mse"], evidence["nmse"], ssim(pred, target, per_sample=True)], dim=1)
 
 
 def _summarize(samples: List[torch.Tensor]) -> Dict[str, float]:
@@ -86,12 +97,15 @@ def _latency(model: torch.nn.Module, masks: torch.Tensor, use_amp: bool) -> floa
     """Median steady-state forward latency in ms/image, excluding I/O and diagnostics."""
     times = []
     with torch.amp.autocast(masks.device.type, enabled=use_amp):
-        require_same_shape(model(masks), masks, "latency prediction/mask")
+        warmup = model(masks)
+        require_same_shape(warmup, masks, "latency prediction/mask")
+        _require_finite(warmup, "latency warmup")
         for _ in range(3):
             t0 = _sync_time(masks.device)
             preds = model(masks)
             times.append((_sync_time(masks.device) - t0) * 1000.0 / len(masks))
             require_same_shape(preds, masks, "latency prediction/mask")
+            _require_finite(preds, "latency prediction")
     return statistics.median(times)
 
 
@@ -128,16 +142,18 @@ def run_w3_sparse_diagnostic(
     I_sparse_c = sparse_renderer(b, A_active)
     require_same_shape(I_socs, masks, "W3 SOCS/mask")
     require_same_shape(I_sparse_c, masks, "W3 sparse/mask")
+    _require_finite(I_sparse_c, "W3 sparse")
     I_sparse_real = I_sparse_c.real
+    errors = per_mask_error_evidence(I_sparse_real, I_socs)
 
     return {
         "socs_min_intensity": float(I_socs.min().item()),
-        "socs_neg_fraction": float((I_socs < 0.0).float().mean().item()),
+        "socs_neg_fraction": float((I_socs < 0.0).double().mean().item()),
         "sparse_min_intensity": float(I_sparse_real.min().item()),
-        "sparse_neg_fraction": float((I_sparse_real < 0.0).float().mean().item()),
+        "sparse_neg_fraction": float((I_sparse_real < 0.0).double().mean().item()),
         "sparse_imag_leakage": float(I_sparse_c.imag.abs().max().item()),
-        "socs_vs_sparse_mse": float(mse(I_sparse_real, I_socs).item()),
-        "socs_vs_sparse_nmse": float(nmse(I_sparse_real, I_socs).item()),
+        "socs_vs_sparse_mse": errors["mse"].mean().item(),
+        "socs_vs_sparse_nmse": errors["nmse"].mean().item(),
     }
 
 
@@ -149,6 +165,7 @@ class _DiagnosticSummary:
         self.means = means
         self.minima = minima
         self.values: Dict[str, float] = {}
+        self.samples: Dict[str, List[float]] = {}
         self.count = 0
         self.worst_stem = ""
         self.worst_value = 0.0
@@ -158,7 +175,7 @@ class _DiagnosticSummary:
             if not math.isfinite(value):
                 raise ValueError(f"Non-finite {key} for {stem}")
             if key in self.means:
-                self.values[key] = self.values.get(key, 0.0) + value
+                self.samples.setdefault(key, []).append(value)
             else:
                 reduce = min if key in self.minima else max
                 self.values[key] = reduce(self.values.get(key, value), value)
@@ -170,7 +187,8 @@ class _DiagnosticSummary:
 
     def result(self) -> Dict[str, Any]:
         return {
-            **{k: v / self.count if k in self.means else v for k, v in self.values.items()},
+            **self.values,
+            **{k: math.fsum(v) / self.count for k, v in self.samples.items()},
             "num_samples": self.count, "worst_stem": self.worst_stem,
             "worst_metric": self.primary, "worst_value": self.worst_value,
         }
@@ -181,79 +199,251 @@ def _two_hop_reach(graph: PupilFrequencyGraph, device: torch.device) -> torch.Te
     # returns only a batch mean and rebuilds both dense graphs on every call.
     step = torch.eye(graph.num_nodes)
     step[graph.pair_k_idx, graph.pair_l_idx] = 1.0
-    return ((step @ step) > 0).to(device=device, dtype=torch.float32)
+    return ((step @ step) > 0).to(device=device, dtype=torch.float64)
 
 
 def _c2_energy(graph: PupilFrequencyGraph, reach: torch.Tensor, mask: torch.Tensor) -> float:
-    spectrum = mask_to_spectrum(mask)
+    spectrum = mask_to_spectrum(mask.double())
     active = graph.extract_active_spectrum(spectrum)
     power = active.real.square() + active.imag.square()
     total = (spectrum.real.square() + spectrum.imag.square()).sum()
-    return ((power * (power @ reach.T)).sum() / total.square().clamp_min(1e-24)).item()
+    num, den = (power * (power @ reach.T)).sum(), total.square().clamp_min(1e-24)
+    _require_finite(torch.stack((num, den, num/den)), "C2 energy")
+    return (num/den).item()
+
+
+def tensor_sha256(tensor: torch.Tensor, role: str) -> str:
+    """Hash the exact decoded 2-D input, with no device or native-endian dependence."""
+    if tensor.ndim != 2 or tensor.is_complex() or not tensor.is_floating_point():
+        raise ValueError("Expected a real, floating-point input image")
+    _require_finite(tensor, role)
+    x = tensor.detach().cpu()
+    canonical = x.float().contiguous()
+    if not torch.equal(canonical.to(x.dtype), x):
+        raise ValueError("Input cannot be represented losslessly as FP32")
+    data = canonical.numpy().astype("<f4", copy=False).tobytes()
+    header = prefixed(b"fdgnn-tensor-v1") + prefixed(role.encode("utf-8")) + struct.pack("<II", *x.shape)
+    return hashlib.sha256(header + prefixed(data)).hexdigest()
+
+
+def _input(mask, target, stem, family_id, split, target_channel):
+    require_same_shape(mask, target, "mask/target")
+    if not all(isinstance(s, str) and s.strip() for s in (stem, family_id, split, target_channel)):
+        raise ValueError("Missing sample identity")
+    mask_hash = tensor_sha256(mask, "mask")
+    target_hash = tensor_sha256(target, "target")
+    t = target.detach().cpu().double().contiguous()
+    lo, hi = t.min().item(), t.max().item()
+    if not 0 <= lo <= hi <= 1:
+        raise ValueError("Target outside [0,1]")
+    return dict(stem=stem, family_id=family_id, split=split, target_channel=target_channel,
+                height=t.size(0), width=t.size(1), mask_sha256=mask_hash, target_sha256=target_hash,
+                target_energy_fp64=t.flatten().square().sum().item(), target_min=lo, target_max=hi)
+
+
+def split_inputs(ds, keys, split, target_channel):
+    """Decode independently in frozen order, before evaluating any model."""
+    if tuple((r["stem"], r.get("family_id")) for r in ds.records) != keys or len(keys) != len(ds):
+        raise ValueError("Dataset does not match frozen split")
+    rows = []
+    for index, (stem, family) in enumerate(keys):
+        mask, target, actual = ds[index]
+        if actual != stem:
+            raise ValueError("Unexpected dataset order")
+        rows.append(_input(mask, target, stem, family, split, target_channel))
+    return tuple(rows)
+
+
+def build_mask_evidence(
+    pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor,
+    *, stem: str, family_id: str, split: str, target_channel: str, support: torch.Tensor,
+) -> dict:
+    """Single prediction. The caller adds the actual shifted and model-dependent observations."""
+    require_same_shape(pred, target, "prediction/target")
+    require_same_shape(mask, target, "mask/target")
+    if pred.ndim == 4 and pred.shape[:2] == (1, 1):
+        pred, target, mask = pred[0], target[0], mask[0]
+    if pred.ndim == 3 and len(pred) == 1:
+        pred, target, mask = pred[0], target[0], mask[0]
+    if pred.ndim != 2:
+        raise ValueError("Expected one image")
+    pred, target, mask = (x.detach().cpu().contiguous() for x in (pred, target, mask))
+    support = support.cpu()
+    identity = _input(mask, target, stem, family_id, split, target_channel)
+    errors = per_mask_error_evidence(pred, target)
+    counts = contour_counts_per_mask(pred, target)
+    parts = spectral_mse_decomposition(pred, target, support, per_sample=True)
+    rings = {k: v[0].tolist() for k, v in spectral_ring_evidence(pred, target, support).items()}
+    bins = [dict(radius=i, **{k: values[i] for k, values in rings.items()})
+            for i in range(len(rings["count"]))]
+    row = {**identity, **{k: v.item() for k, v in counts.items()},
+           **{k: parts[k].item() for k in (*BANDS, "parseval_error")},
+           **physical_validity_diagnostics(pred), "radial_bins": bins,
+           "squared_error_sum_fp64": errors["squared_error_sum_fp64"].item(),
+           "mse": errors["mse"].item(), "nmse": errors["nmse"].item(),
+           "ssim": ssim(pred, target).item(), "spectral_rel_l2": spectral_rel_l2(pred, target),
+           "sobel_grad_l1": edge_contour_error(pred, target)["sobel_grad_l1"]}
+    add_hex(row, (*BASE[:2], *BANDS))
+    return row
 
 
 def _donor_bank(model: FDGNNModel, ds: MetalSetDataset, device: torch.device):
-    """One descriptor per recipient, in manifest order. Never retain full-set MP states."""
     stems = [r["stem"] for r in ds.records]
     families = [r.get("family_id") for r in ds.records]
     donors = cross_family_donors(stems, families)
-    descriptors = []
-    # A fixed per-mask shape makes the actual scores independent of loader batching.
-    for mask, _, _ in ds:
+    descriptors = {}
+    for i, stem in enumerate(stems):
+        mask, _, actual = ds[i]
+        if actual != stem:
+            raise ValueError("Unexpected donor order")
         spectrum = model.mask_spectrum(mask.unsqueeze(0).to(device))
-        if model.global_context == "g1":
-            _, aux = model.predict_modes_from_spectrum(spectrum, return_aux=True)
-            descriptors.append(aux["g_m"])
-        else:
-            descriptors.append(model.global_encoder(spectrum))
-    g = torch.cat(descriptors)
-    bank = {s: g[j:j + 1] for s, j in zip(stems, donors)}
-    donor_stems = {s: stems[j] for s, j in zip(stems, donors)}
-    return bank, donor_stems, gm_collapse_metrics(g)
+        descriptors[stem] = model.encode_context(spectrum)
+        _require_finite(descriptors[stem], "descriptor")
+    return descriptors, {s: stems[j] for s, j in zip(stems, donors)}
 
 
-def _shuffle_scores(
-    predictions: torch.Tensor, shuffled: torch.Tensor, targets: torch.Tensor,
-) -> torch.Tensor:
+def _shuffle_scores(predictions, shuffled, targets):
     require_same_shape(shuffled, predictions, "shuffled prediction")
-    delta = (shuffled - predictions).flatten(1)
-    relative = delta.norm(dim=1) / predictions.flatten(1).norm(dim=1).clamp_min(1e-12)
-    return torch.stack([
-        delta.abs().mean(1), delta.abs().amax(1), relative,
-        (shuffled.double() - targets.double()).square().mean((-2, -1)),
-        nmse(shuffled, targets, per_sample=True),
-    ], dim=1)
+    errors = per_mask_error_evidence(shuffled, targets)
+    if predictions.is_complex():
+        raise ValueError("Expected real predictions")
+    _require_finite(predictions, "unshuffled prediction")
+    delta = (shuffled.double() - predictions.double()).flatten(1)
+    norm = predictions.double().flatten(1).norm(dim=1)
+    relative = delta.norm(dim=1) / norm.clamp_min(1e-12)
+    values = torch.stack([delta.abs().mean(1), delta.abs().amax(1), relative, errors["mse"], errors["nmse"],
+                          delta.square().sum(1), errors["squared_error_sum_fp64"], norm], dim=1)
+    _require_finite(values, "shuffle observations")
+    return values
 
 
-def _family_shuffle_report(diffs: torch.Tensor, metrics: dict, donors: Dict[str, str]) -> dict:
-    delta = diffs[:, 4].mean().item() - metrics["nmse"]
-    return {
-        "permutation": "whole split sorted by (family_id, stem), rotated by largest family size",
-        "num_samples": len(diffs), "donor_by_stem": donors,
-        "mean_abs_diff": diffs[:, 0].mean().item(), "max_abs_diff": diffs[:, 1].max().item(),
-        "mean_rel_l2": diffs[:, 2].mean().item(),
-        "unshuffled_mse": metrics["mse"], "shuffled_mse": diffs[:, 3].mean().item(),
-        "unshuffled_nmse": metrics["nmse"], "shuffled_nmse": diffs[:, 4].mean().item(),
-        "delta_nmse_on_shuffle": delta, "rel_nmse_degradation": delta / (metrics["nmse"] + 1e-12),
-    }
+def _family_shuffle_report(rows, spec):
+    return shuffle_summary(rows, spec)
+
+
+@torch.no_grad()
+def closure_diagnostics(features, confidence):
+    """Report phase-feature energy and coverage without masking the learned branch."""
+    _require_finite(features, "closure features")
+    _require_finite(confidence, "closure confidence")
+    high = confidence >= 100 / 101
+    real, imag = features.double().reshape(*confidence.shape[:2], -1).chunk(2, dim=-1)
+    energy = real.square() + imag.square()
+    _require_finite(energy, "closure energy")
+    return dict(coverage=high.double().mean().item(), rejection=(~high).double().mean().item(),
+                rms=energy.mean().sqrt().item(),
+                high_rms=energy[high].mean().sqrt().item() if high.any() else None)
+
+
+@torch.no_grad()
+def gauge_band_diagnostics(active, input_grad, contraction, reference):
+    """Stratify a paired probe in physical coordinates, outside the optimizer graph."""
+    if (active.shape != input_grad.shape or contraction.shape != reference.shape
+            or contraction.shape[:-1] != active.shape):
+        raise ValueError("Expected aligned active nodes, gradients and physical contractions")
+    amplitude = active.abs()
+    _require_finite(amplitude, "node magnitude")
+    _require_finite(input_grad, "input gradient")
+    _require_finite(contraction, "contraction")
+    _require_finite(reference, "reference contraction")
+    bands = {"zero": amplitude == 0, "tiny": (amplitude > 0) & (amplitude <= 1e-8),
+             "weak": (amplitude > 1e-8) & (amplitude <= 1e-6), "ordinary": amplitude > 1e-6}
+    report = {}
+    for name, mask in bands.items():
+        target = reference[mask].to(torch.complex128)
+        delta = contraction[mask].to(torch.complex128) - target
+        norms = torch.stack((input_grad[mask].to(torch.complex128).norm(), delta.norm(),
+                             delta.norm() / target.norm().clamp_min(1e-12)))
+        _require_finite(norms, "gauge diagnostics")
+        report[name] = dict(count=int(mask.sum()), input_grad_norm=float(norms[0]),
+                            contraction_error=float(norms[1]), contraction_relative=float(norms[2]))
+    return report
+
+
+def _gauge_counterpart(model):
+    """Independent diagnostic replica using the opposite transport and identical buffers."""
+    other = copy.deepcopy(model)
+    mode = "legacy" if model.complex_transport_mode == "smooth_gauge" else "smooth_gauge"
+    other.complex_transport_mode = mode
+    for layer in other.layers:
+        layer.complex_transport_mode = mode
+    return other.requires_grad_(False)
+
+
+@torch.no_grad()
+def _gauge_probe(model, counterpart, spectrum, target):
+    """Measure MSE input VJP separately from timed inference and the training graph."""
+    with torch.enable_grad():
+        x = spectrum.detach().requires_grad_()
+        pred, aux = model.forward_from_spectrum(x, return_aux=True)
+        require_same_shape(pred, target, "transport probe")
+        grad, = torch.autograd.grad((pred - target).square().mean(), x)
+    _, other = counterpart.predict_modes_from_spectrum(spectrum, return_aux=True)
+    return gauge_band_diagnostics(aux["A_active"], model._extract_active(grad), aux["u_k"], other["u_k"])
+
+
+def _raw_socs(model, graph, mask):
+    spectrum = getattr(model, "mask_spectrum", mask_to_spectrum)(mask)
+    active = graph.extract_active_spectrum(spectrum)
+    return physical_validity_diagnostics(model.renderer(model.predict_modes(mask), active))
+
+
+def _standalone_micro(cfg_path, cfg, args):
+    """Bound the historical P0 CPU fixtures to local synthetic inputs, never pilot paths."""
+    data = cfg.get("data", {})
+    if ("stage" in cfg or args.device != "cpu" or data.get("image_size", 128) > 48
+            or cfg.get("graph", {}).get("k_cut") != 3 or args.split != "test"):
+        return False
+    if not cfg_path.exists():
+        return str(cfg_path) == args.data_root == "synthetic" and not args.checkpoint
+    root = cfg_path.resolve().parent
+    if (cfg_path.name != "synthetic.json" or Path(args.data_root).resolve() != root
+            or not args.checkpoint or not args.out_json or args.model != "b0"
+            or any(Path(p).resolve().parent != root for p in (args.checkpoint, args.out_json))):
+        return False
+    for split in ("train", "val", "test"):
+        if Path(data.get(split + "_manifest", "")).resolve() != root / (split + ".csv"):
+            return False
+    rows = read_manifest(root / "test.csv")[0]
+    if not 0 < len(rows) <= 8:
+        return False
+    for i, row in enumerate(rows):
+        if row.get("stem") != f"test{i}":
+            return False
+        for j, name in enumerate(("mask", "litho", "resist")):
+            path = root / f"test{i}_{j}.png"
+            if row.get(name + "_relpath") != path.name or path.is_symlink():
+                return False
+    return True
 
 
 @torch.no_grad()
 def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path)
+    context = colab_context()
+    exp6 = cfg.get("experiment_id") == "EXP-0006"
+    # Keep standalone, unversioned CPU micro-fixtures on the P0 report schema.
+    micro = exp6 and not context and _standalone_micro(cfg_path, cfg, args)
+    scheduled = (exp6 and not micro) or context.get("experiment_id") == "EXP-0006"
+    if scheduled:
+        from .exp0006 import dispatch_args, build_case_model
+        case = dispatch_args(cfg_path, context, args, "evaluate")
+        cfg = case.config
     data_cfg = cfg.get("data", {})
     graph_cfg = cfg.get("graph", {})
-    model_cfg = dict(cfg.get("model", {}))
+    model_cfg = dict(case.model_cfg if scheduled else cfg.get("model", {}))
 
     if args.target_channel is not None:
         data_cfg["target_channel"] = args.target_channel
 
     device = resolve_device(args.device)
     use_amp = bool(getattr(args, "amp", False) and device.type == "cuda")
-    manifests = configured_manifests(cfg_path, data_cfg)
+    manifests = case.manifests if scheduled else configured_manifests(cfg_path, data_cfg)
     provenance = run_metadata(cfg_path, manifests, device)
     exp5 = cfg.get("experiment_id") == "EXP-0005"
+    dispatched = exp5 or "variant" in provenance or (exp6 and (args.checkpoint is not None or "train" in cfg))
+    training_hashes = None
     if exp5:
         from .exp0005 import require_dispatch
 
@@ -272,17 +462,51 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     ckpt_data = None
     model_name = args.model
     checkpoint_sha256 = None
-    if args.checkpoint is not None:
-        checkpoint_sha256 = sha256_file(Path(args.checkpoint))
-        ckpt_data = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    if dispatched:
+        split = case.eval_split if scheduled else "test"
+        if not args.checkpoint or not args.out_json or args.split != split or args.max_samples is not None or use_amp:
+            raise EvidenceError("Formal evaluation requires the complete FP32 split and selected weights")
+        checkpoint = Path(args.checkpoint)
+        model_name = model_name or checkpoint.stem[:-5]
+        if (checkpoint.name != f"{model_name}_best.pt"
+                or Path(args.out_json) != checkpoint.with_name(f"{model_name}_{split}_eval.json")
+                or ("variant" in provenance and checkpoint.parent.name !=
+                    (case.run_id if scheduled else provenance["variant"]))):
+            raise EvidenceError("Formal checkpoint or report path mismatch")
+        resolved = resolve_model_config(
+            model_name, model_cfg, resist_sigmoid_head=args.resist_sigmoid_head,
+            direct_cnn_activation=getattr(args, "direct_cnn_activation", None),
+            resist_head_type=getattr(args, "resist_head_type", None),
+        )
+        if exp6:
+            resolved = resolve_exp0006_model_config(model_name, resolved)
+        cache = None
+        if cfg.get("experiment_id") == "EXP-0004":
+            cache = strict_json(artifact_bytes(checkpoint.with_name(f"{model_name}_train_metrics.json")))[
+                "cache_resized_in_ram"]
+        expected = expected_training_config(cfg, resolved, model_name, cache=cache)
         if exp5:
-            _check_fields(ckpt_data, {"model_name": case.model, "model_cfg": case.model_cfg,
-                                     "config": case.config}, "EXP-0005 checkpoint")
-            _check_fields(ckpt_data.get("provenance"), case.provenance, "EXP-0005 checkpoint")
-        if "model_name" in ckpt_data:
-            if model_name is not None and model_name != ckpt_data["model_name"]:
-                raise ValueError("--model conflicts with checkpoint model_name")
-            model_name = str(ckpt_data["model_name"])
+            _check_fields(provenance, case.context, "dispatched evaluation")
+            provenance["rng_protocol"] = cfg["train"]["rng_protocol"]
+        if exp6:
+            provenance.update(experiment_id="EXP-0006", seed=expected["train"]["seed"],
+                              effective_config_sha256=effective_config_hash(expected))
+        if scheduled:
+            provenance.update(rng_protocol=cfg["train"]["rng_protocol"], resist_head_type=case.spec.head)
+            _check_fields(provenance, case.provenance, "EXP-0006 evaluation")
+        log, saved, training_hashes = audit_training(
+            checkpoint.parent, model_name, provenance, cfg, resolved, expected,
+            _checked(frozen_stems)(manifests, provenance))
+        ckpt_data = saved["best"]
+        checkpoint_sha256 = training_hashes[checkpoint.name]
+        provenance.update(training_identity_sha256=log["training_identity_sha256"], checkpoint_epoch=log["best_epoch"],
+                          training_cache_resized_in_ram=log["cache_resized_in_ram"])
+    elif args.checkpoint is not None:
+        ckpt_data, checkpoint_sha256 = load_verified_checkpoint(Path(args.checkpoint), expected_sha256=None)
+    if ckpt_data is not None and "model_name" in ckpt_data:
+        if model_name is not None and model_name != ckpt_data["model_name"]:
+            raise ValueError("--model conflicts with checkpoint model_name")
+        model_name = str(ckpt_data["model_name"])
     if model_name is None:
         raise ValueError("Must specify --model or provide a --checkpoint containing 'model_name'.")
 
@@ -312,7 +536,12 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         model_name, model_cfg, resist_sigmoid_head=args.resist_sigmoid_head, direct_cnn_activation=activation,
         resist_head_type=head_type,
     )
-    model = build_model(model_name, graph, {"model": model_cfg}).to(device)
+    if exp6:
+        model_cfg = resolve_exp0006_model_config(model_name, model_cfg)
+    if dispatched and model_cfg != resolved:
+        raise EvidenceError("Resolved model differs from dispatched checkpoint")
+    model = (build_case_model(model_name, graph, model_cfg) if scheduled else
+             build_model(model_name, graph, {"model": model_cfg})).to(device)
     if ckpt_data is not None:
         state = ckpt_data["model_state_dict"] if isinstance(ckpt_data, dict) and "model_state_dict" in ckpt_data else ckpt_data
         model.load_state_dict(state)
@@ -347,6 +576,22 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             max_samples=args.max_samples,
         )
 
+    experiment = cfg.get("experiment_id", "synthetic")
+    if scheduled:
+        keys = case.split_keys
+    elif exp6:
+        if args.split not in manifests:
+            raise ValueError("Formal evaluation requires a frozen manifest")
+        records = read_manifest(manifests[args.split])[0]
+        keys = tuple((r["stem"], r["family_id"]) for r in records)
+    elif exp5:
+        keys = case.test_keys
+    else:
+        keys = tuple((r["stem"], r.get("family_id")) for r in ds.records)
+    families = dict(keys)
+    if len(keys) != len(families):
+        raise ValueError("Duplicate stem")
+    frozen = split_inputs(ds, keys, args.split, target_channel)
     cache = bool(cfg.get("train", {}).get("cache_resized_in_ram", False))
     if cache:
         build_ram_cache((ds,), 1024.0)
@@ -356,32 +601,31 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    original = []
-    shifted = []
-    shuffle_diffs = []
-    per_mask_metrics = []
-    families = {r["stem"]: r.get("family_id") for r in getattr(ds, "records", ())}
-    support = difference_set_mask(graph.coords_yx, graph.grid_size).to(device)
-    spectral_parts = []
+    rows = []
+    has_modes = hasattr(model, "predict_modes")
     has_context = isinstance(model, FDGNNModel) and model.global_encoder is not None
-    upgraded = (exp5 or model_name in ("c2_g0", "c2_g2_film") or "resist_head_type" in model_cfg
+    upgraded = (exp5 or exp6 or model_name in ("c2_g0", "c2_g2_film") or "resist_head_type" in model_cfg
                 or getattr(args, "cross_family_shuffle", False))
-    bank = None
-    if upgraded and has_context:
-        bank, donor_stems, collapse = _donor_bank(model, ds, device)
+    # EXP-0004's historical within-batch diagnostic is display-only, never schema 2.
+    legacy = has_context and not upgraded
+    legacy_diffs = []
+    spec = AuditSpec(experiment, args.split, target_channel, keys, graph.grid_size, has_modes,
+                     has_context, getattr(model, "global_context", None) == "g0", frozen, k_cut,
+                     bool(args.w3_sparse_diagnostic and has_modes))
+    support = difference_set_mask(graph.coords_yx, graph.grid_size)
+    if has_context and not legacy:
+        bank, donor_stems = _donor_bank(model, ds, device)
+    closure_rows, gauge_rows = {}, {}
+    probe_sec = 0.
+    counterpart = None
+    if (exp6 and (scheduled or cfg.get("train", {}).get("stability_telemetry") is True)
+            and model_name == "c2_g0" and model.use_equivariant_stream and model.hex_proj is None
+            and model.film_policy.graph_film and model.film_policy.mode_film and model.film_policy.readout_film
+            and model_cfg.get("resist_norm_type") == "groupnorm"):
+        counterpart = _gauge_counterpart(model)
     latency_masks = []
     latency_count = 0
     latency_times = []
-    radial = {}
-    total_sobel = 0.0
-    total_contour_mae = 0.0
-    total_contour_err = 0.0
-    total_spec_l2 = 0.0
-    min_intensity = float("inf")
-    neg_pixels = 0
-    total_pixels = 0
-    max_hermitian = 0.0
-    n_samples = 0
 
     shift = _DiagnosticSummary("max_spatial_rel_l2", means=(
         "mean_spatial_rel_l2", "mean_spectral_rel_l2", "mean_mode_rel_l2",
@@ -406,98 +650,82 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         if latency_count < 16:
             latency_masks.append(masks[: 16 - latency_count])
             latency_count += len(latency_masks[-1])
-        legacy_shuffle = has_context and not upgraded and bsz >= 2
         t0 = _sync_time(device)
         with torch.amp.autocast(device.type, enabled=use_amp):
-            if bank is not None:
-                # Match the descriptor pass, even when the loader has a singleton tail.
-                pairs = [model(mask, return_aux=True) for mask in masks.split(1)]
-                preds = torch.cat([y for y, _ in pairs])
-            elif legacy_shuffle:
+            if upgraded:
+                outputs = [model(x, return_aux=True) if has_context else (model(x), None)
+                           for x in masks.split(1)]
+                preds = torch.cat([y for y, _ in outputs])
+            elif legacy and bsz >= 2:
                 preds, aux = model(masks, return_aux=True)
             else:
                 preds = model(masks)
         latency_times.append((_sync_time(device) - t0) * 1000.0 / bsz)
         require_same_shape(preds, masks, "evaluation prediction/mask")
-        preds = preds.float()
-        parts = spectral_mse_decomposition(preds, targets, support, per_sample=True)
-        spectral_parts.append(parts)
-        scores = _per_sample(preds, targets)
-        if upgraded:
-            scores = scores.double()
-            scores[:, 0] = parts["mse"]
-        original.append(scores)
-        rows = torch.stack([parts["mse"], scores[:, 1], parts["dc_mse"], parts["ac_mse"],
-                            contour_iou_per_mask(preds, targets)], dim=1).tolist()
-        for stem, values in zip(stems, rows):
-            per_mask_metrics.append({
-                "stem": stem, "family_id": families.get(stem),
-                **dict(zip(("mse", "nmse", "dc_mse", "ac_mse", "contour_iou"), values)),
-            })
-        if bank is not None:
-            shuffled = torch.cat([
-                model.render_with_shuffled_context(aux, bank[stem])
-                for stem, (_, aux) in zip(stems, pairs)
-            ])
-            shuffle_diffs.append(_shuffle_scores(preds, shuffled, targets))
-            del pairs
-        elif legacy_shuffle:
-            # Only the descriptor is permuted. No hooks or persistent changes to the model.
+        if legacy and bsz >= 2:
             shuffled = model.render_with_shuffled_context(aux)
-            require_same_shape(shuffled, masks, "shuffled prediction/mask")
-            delta = (shuffled - preds).flatten(1)
-            rel = delta.norm(dim=1) / preds.flatten(1).norm(dim=1).clamp_min(1e-12)
-            shuffle_diffs.append(torch.stack([delta.abs().mean(1), delta.abs().amax(1), rel], dim=1))
-            del aux
-
+            legacy_diffs.append(_shuffle_scores(preds, shuffled, targets)[:, :3])
         shifted_masks = torch.roll(masks, shifts=TEST_SHIFT_YX, dims=(-2, -1))
         shifted_targets = torch.roll(targets, shifts=TEST_SHIFT_YX, dims=(-2, -1))
         with torch.amp.autocast(device.type, enabled=use_amp):
-            # Match the unshifted forward shape, including the last partial batch.
             shifted_preds = (torch.cat([model(x) for x in shifted_masks.split(1)])
-                             if bank is not None else model(shifted_masks))
+                             if upgraded else model(shifted_masks))
         require_same_shape(shifted_preds, shifted_masks, "shifted prediction/mask")
-        shifted.append(_per_sample(shifted_preds.float(), shifted_targets))
-        ec = edge_contour_error(preds, targets)
-        total_sobel += ec["sobel_grad_l1"] * bsz
-        total_contour_mae += ec["contour_mae"] * bsz
-        total_contour_err += ec["contour_err"] * bsz
-        df = diff_freq_error(preds, targets)
-        total_spec_l2 += df["spectral_rel_l2"] * bsz
-        for radius, value in df["radial_eq"].items():
-            radial[radius] = radial.get(radius, 0.0) + value * bsz
-        pv = physical_validity_diagnostics(preds)
-        min_intensity = min(min_intensity, pv["min_intensity"])
-        neg_pixels += int((preds < 0.0).sum().item())
-        total_pixels += int(preds.numel())
-        max_hermitian = max(max_hermitian, pv["hermitian_residual"])
-        # A fixed one-mask diagnostic shape keeps even the tail independent
-        # of loader batch size. Only the timing probe retains example images.
-        for stem, mask in zip(stems, masks.split(1)):
-            shift.update(stem, shift_equivariance_error(model, mask))
-            phase.update(stem, global_phase_invariance_error(model, mask))
-            energy.update(stem, {"C2_energy": _c2_energy(graph, reach, mask)})
+        for i, (stem, mask) in enumerate(zip(stems, masks.split(1))):
+            row = build_mask_evidence(preds[i], targets[i], mask[0], stem=stem, family_id=families.get(stem),
+                                      split=args.split, target_channel=target_channel, support=support)
+            sp, st = shifted_preds[i].cpu(), shifted_targets[i].cpu()
+            shifted = per_mask_error_evidence(sp, st)
+            shifted_sum = shifted["squared_error_sum_fp64"].item()
+            row.update(shifted_squared_error_sum_fp64=shifted_sum, shifted_mse=shifted["mse"].item(),
+                       shifted_nmse=shifted_sum/(row["target_energy_fp64"] + 1e-12), shifted_ssim=ssim(sp, st).item())
+            add_hex(row, (BASE[2],))
+            if upgraded and has_context:
+                aux = outputs[i][1]
+                probe = scheduled and ("hex_confidence" in aux or counterpart is not None)
+                if probe:
+                    start_probe = _sync_time(device)
+                if exp6 and "hex_confidence" in aux:
+                    closure_rows[stem] = closure_diagnostics(aux["hex_features"], aux["hex_confidence"])
+                if counterpart is not None:
+                    gauge_rows[stem] = _gauge_probe(model, counterpart, aux["A_full"], targets[i:i+1])
+                if probe:
+                    probe_sec += _sync_time(device) - start_probe
+                if not torch.equal(aux["g_m"], bank[stem]):
+                    raise ValueError("Descriptor differs from donor pass")
+                donor = donor_stems[stem]
+                shuffled = model.render_with_shuffled_context(aux, bank[donor])
+                diff = _shuffle_scores(preds[i:i+1].cpu(), shuffled.cpu(), targets[i:i+1].cpu())[0]
+                fields = ("mean_abs_diff", "max_abs_diff", "mean_rel_l2", "shuffled_mse",
+                          "shuffled_nmse", *SHUFFLE_BASE, "prediction_norm_fp64")
+                row.update(donor_stem=donor, gm_descriptor_fp64=bank[stem][0].double().tolist(),
+                           shuffle=dict(zip(fields, diff.tolist())))
+                add_hex(row["shuffle"], SHUFFLE_BASE)
+            sd = shift_equivariance_error(model, mask, return_observations=True)
+            pd = global_phase_invariance_error(model, mask, return_observations=True)
+            row["shift_observations"] = sd.pop("shift_observations")[0]
+            row["phase_observations"] = pd.pop("phase_observations")[0]
+            row.update(shift_equivariance_diag=sd, global_phase_invariance_diag=pd,
+                       C2_energy=_c2_energy(graph, reach, mask))
+            shift.update(stem, sd)
+            phase.update(stem, pd)
+            energy.update(stem, {"C2_energy": row["C2_energy"]})
+            if has_modes:
+                row["socs"] = _raw_socs(model, graph, mask)
             if sparse is not None:
-                w3.update(stem, run_w3_sparse_diagnostic(model, graph, mask, sparse))
-        n_samples += bsz
+                row["w3_sparse_diagnostic"] = run_w3_sparse_diagnostic(model, graph, mask, sparse)
+                w3.update(stem, row["w3_sparse_diagnostic"])
+            rows.append(row)
 
-    if not n_samples:
+    if not rows:
         raise ValueError("Empty evaluation set")
-    denom = n_samples
+    scores = canonical_scores(rows, spec)
     timing_batch = torch.cat(latency_masks)
     latency_by_batch = {
         str(size): _latency(model, timing_batch[:size], use_amp)
         for size in (1, 16) if size <= len(timing_batch)
     }
 
-    energies = {key: torch.cat([p[key] for p in spectral_parts]).mean().item()
-                for key in ("mse", "dc_mse", "ac_mse", "in_band_mse", "out_of_band_mse")}
-    spatial = energies.pop("mse")
-    energies["dc_mse_fraction"] = energies["dc_mse"] / spatial if spatial else 0.0
-    energies["parseval_error"] = torch.cat([p["parseval_error"] for p in spectral_parts]).max().item()
-    if upgraded:
-        # Reduce the same per-mask values used for the paired comparison.
-        total_contour_err = denom - math.fsum(row["contour_iou"] for row in per_mask_metrics)
     result: Dict[str, Any] = {
         **provenance,
         "checkpoint_sha256": checkpoint_sha256,
@@ -513,26 +741,17 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "image_size": image_size,
         "k_cut": k_cut,
         "num_parameters": count_parameters(model),
-        "num_samples": n_samples,
-        "per_mask_metrics": per_mask_metrics,
-        "shifted_test_metrics": {
-            "shift_yx": list(TEST_SHIFT_YX),
-            "num_samples": sum(len(batch) for batch in shifted),
-            **_summarize(shifted),
-        },
+        "experiment_id": experiment,
+        "metric_precision": "fp64",
+        "phase_diagnostic_scope": "polarity_and_rotations" if has_modes else "polarity_only",
+        "tensor_hash_protocol": "fdgnn-tensor-v1",
+        "num_samples": len(rows),
+        "per_mask_metrics": rows,
+        **input_digests(rows),
+        "shifted_test_metrics": scores["shifted_test_metrics"],
         "metrics": {
-            **_summarize(original),
-            **energies,
-            "sobel_grad_l1": total_sobel / denom,
-            "contour_mae": total_contour_mae / denom,
-            "contour_err": total_contour_err / denom,
-            "contour_iou": 1.0 - total_contour_err / denom,
-            "spectral_rel_l2": total_spec_l2 / denom,
-            "radial_eq": {str(r): val / denom for r, val in radial.items()},
-            "min_intensity": min_intensity,
-            "neg_fraction": float(neg_pixels) / float(max(total_pixels, 1)),
-            "max_hermitian_residual": max_hermitian,
-            "latency_ms_per_img": latency_by_batch["1"] if exp5 else statistics.median(latency_times),
+            **scores["metrics"],
+            "latency_ms_per_img": latency_by_batch["1"] if exp5 or exp6 else statistics.median(latency_times),
             "latency_ms_per_img_by_batch": latency_by_batch,
             "peak_vram_mb": (
                 float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
@@ -545,19 +764,21 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         "global_phase_invariance_diag": phase.result(),
     }
 
-    if bank is not None:
-        result["cross_mask_gm_shuffle_diag"] = _family_shuffle_report(
-            torch.cat(shuffle_diffs).cpu().double(), result["metrics"], donor_stems,
-        )
-        result["gm_collapse_diag"] = collapse
-    elif shuffle_diffs:
-        diffs = torch.cat(shuffle_diffs).cpu().double()
+    if closure_rows:
+        result["hex_closure_diagnostics"] = closure_rows
+    if gauge_rows:
+        result["transport_diagnostics"] = gauge_rows
+    if not dispatched and args.checkpoint is not None:
+        result["audit_status"] = "legacy_unverified"
+    if not legacy:
+        result["evidence_schema_version"] = 2
+        result["cross_mask_gm_shuffle_diag"], result["gm_collapse_diag"] = _family_shuffle_report(rows, spec)
+    elif legacy_diffs:
+        diffs = torch.cat(legacy_diffs).cpu()
         result["cross_mask_gm_shuffle_diag"] = {
             "permutation": "roll(+1) within each batch",
-            "num_samples": len(diffs),
-            "num_batches": len(shuffle_diffs),
-            "mean_abs_diff": diffs[:, 0].mean().item(),
-            "max_abs_diff": diffs[:, 1].max().item(),
+            "num_samples": len(diffs), "num_batches": len(legacy_diffs),
+            "mean_abs_diff": diffs[:, 0].mean().item(), "max_abs_diff": diffs[:, 1].max().item(),
             "mean_rel_l2": diffs[:, 2].mean().item(),
         }
 
@@ -569,11 +790,24 @@ def evaluate_from_args(args: argparse.Namespace) -> Dict[str, Any]:
     if upgraded:
         result.update(cache_build_sec=ds.cache_build_sec, cache_mb=ds.cache_bytes / 2**20,
                       total_wall_sec=_sync_time(device) - eval_start)
+    if not legacy:
+        if exp5:
+            result["data_root"] = str(Path(args.data_root).resolve())
+        audit_report(result, spec)
+    if scheduled:
+        result["shifted_metrics"] = result.pop("shifted_test_metrics")
+        result["g5_probe_sec"] = probe_sec
+        result["evaluation_images_per_sec"] = len(rows) / result["total_wall_sec"]
     report = json.dumps(result, indent=2, allow_nan=False)
     if args.out_json is not None:
         out_path = Path(args.out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(report, encoding="utf-8")
+        if training_hashes is None:
+            out_path.write_text(report, encoding="utf-8")
+        else:
+            hashes = publish_evaluation(out_path, result, training_hashes)
+            if audit_evaluation(out_path, result, training_hashes) != hashes:
+                raise EvidenceError("Artifacts changed during publication")
         print(f"Saved evaluation report to {out_path}")
     else:
         print(report)

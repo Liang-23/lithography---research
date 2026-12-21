@@ -1,0 +1,47 @@
+# EXP-0006 draft. Only the frozen scheduler may resolve cases.
+experiment_id: EXP-0006
+stage: track1_resist
+data:
+  image_size: 128
+  resize_mode: area
+  target_channel: resist
+  train_manifest: pilot_train.csv
+  val_manifest: pilot_val.csv
+  test_manifest: pilot_test.csv
+  train_random_shift: false
+
+graph:
+  k_cut: 16
+
+model:
+  rank: 12
+  num_layers: 2
+  d_inv: 64
+  d_eq: 16
+  d_q: 16
+  d_g: 64
+  pad_factor: 2
+  input_fft_fp64: true
+  eps: 1.0e-8
+  softmod_tau: 1.0
+  use_equivariant_stream: true
+  resist_head_type: none
+  hex_closure_mode: none
+  complex_transport_mode: legacy
+
+train:
+  rng_protocol: exp0004-v2
+  seed: 42
+  epochs: 50
+  early_stop: false
+  batch_size: 8
+  lr: 0.001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  ssim_weight: 0.0
+  cache_resized_in_ram: true
+  num_workers: 0
+  optimizer: AdamW
+  scheduler: CosineAnnealingLR
+  amp: true
+  evaluation_amp: false

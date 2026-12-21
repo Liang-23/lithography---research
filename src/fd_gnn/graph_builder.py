@@ -29,6 +29,25 @@ DEFAULT_MULTISCALE_OFFSETS: Tuple[Tuple[int, int], ...] = (
 )
 
 
+def build_hex_triples(q_coords_yx: torch.Tensor) -> torch.Tensor:
+    """Return indices of half-plane q <= r, q+r triples in coordinate order."""
+    if (q_coords_yx.ndim != 2 or q_coords_yx.shape[1] != 2
+            or q_coords_yx.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64)):
+        raise ValueError("Expected integer (Q, 2) difference coordinates")
+    coords = [tuple(q) for q in q_coords_yx.tolist()]
+    index = {q: i for i, q in enumerate(coords)}
+    if len(index) != len(coords) or (0, 0) in index:
+        raise ValueError("Invalid difference coordinates")
+    half = sorted(q for q in coords if q > (0, 0))
+    triples = []
+    for i, q in enumerate(half):
+        for r in half[i:]:
+            qr = (q[0] + r[0], q[1] + r[1])
+            if qr in index:  # The positive half-plane is closed under addition.
+                triples.append((index[q], index[r], index[qr]))
+    return torch.tensor(triples, dtype=torch.long, device="cpu").reshape(-1, 3)
+
+
 def _parse_grid_size(grid_size: Union[int, Tuple[int, int], Sequence[int]]) -> Tuple[int, int]:
     if isinstance(grid_size, int):
         return (grid_size, grid_size)

@@ -26,6 +26,7 @@ from torch import nn
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
+from fd_gnn import audit_invariants as audit
 from fd_gnn import evaluate, exp0005, metrics, run_metadata as metadata, train
 from fd_gnn.dataset import MetalSetDataset
 from fd_gnn.fft_ops import mask_to_spectrum
@@ -47,6 +48,10 @@ SMALL = dict(rank=4, d_inv=16, d_eq=4, d_q=4, d_g=16)
 COUNTS = (277720, 347544, 419616, 347546, 363529, 293705, 444961)
 
 
+frozen_integration = unittest.skipUnless(
+    os.environ.get("FDGNN_FROZEN_INTEGRATION") == "1", "Requires the frozen checkout and manifests")
+
+
 def pilot_metadata():
     # Synthetic identity fixture only. Never open or stage any external PNG.
     pilot, _ = read_pilot_manifests()
@@ -64,8 +69,16 @@ def make_masks(n=32):
 
 
 def max_relative(actual, expected):
+    dtype = torch.complex128 if actual.is_complex() or expected.is_complex() else torch.float64
+    actual, expected = actual.to(dtype), expected.to(dtype)
+    if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
+        raise ValueError("Non-finite observation")
     delta = (actual - expected).flatten(1).norm(dim=1)
-    return (delta / expected.flatten(1).norm(dim=1).clamp_min(1e-12)).max().item()
+    den = expected.flatten(1).norm(dim=1).clamp_min(1e-12)
+    ratio = delta / den
+    if not torch.isfinite(torch.stack((delta, den, ratio))).all():
+        raise ValueError("Non-finite relative error")
+    return ratio.max().item()
 
 
 def synthetic_data(base):
@@ -107,7 +120,6 @@ class ModuleTests(unittest.TestCase):
 
     @torch.no_grad()
     def test_matrix_symmetry_at_pilot_resolution(self):
-        pilot = pilot_metadata()
         graph = PupilFrequencyGraph(128, 16)
         masks = make_masks(128)
         digests = set()
@@ -116,15 +128,19 @@ class ModuleTests(unittest.TestCase):
         support = metrics.difference_set_mask(graph.coords_yx, graph.grid_size)
         self.assertEqual(len(exp0005.MATRIX), len(COUNTS))
         for spec, expected_count in zip(exp0005.MATRIX, COUNTS):
-            case = exp0005.case_identity(ROOT, spec, "a" * 40, exp0005.PLAN_SHA256, pilot)
-            digests.add(case.context["effective_config_sha256"])
-            cfg = case.config
+            # Keep the identity/dispatch integration separate from this synthetic model test.
+            path = ROOT / spec.config
+            self.assertEqual(metadata.frozen_text_hashes(path.read_bytes())[1], exp0005.CONFIG_SHA256[spec.stage])
+            cfg = train.load_config(path)
+            model_cfg = resolve_model_config(spec.model, cfg["model"], resist_head_type=spec.head)
+            effective = train.effective_training_config(cfg, model_cfg, model_name=spec.model)
+            digests.add(metadata.effective_config_hash(effective))
             self.assertEqual((cfg["data"]["image_size"], cfg["model"]["rank"], cfg["graph"]["k_cut"]), (128, 12, 16))
             self.assertEqual([cfg["train"][k] for k in ("seed", "epochs", "num_workers", "cache_resized_in_ram",
                                                         "rng_protocol")], [42, 50, 0, True, "exp0004-v2"])
             self.assertEqual(cfg, train._fallback_yaml_load((ROOT / spec.config).read_text(encoding="utf-8")))
             torch.manual_seed(42)
-            model = build_model(spec.model, graph, case.model_cfg).eval()
+            model = build_model(spec.model, graph, model_cfg).eval()
             self.assertEqual(count_parameters(model), expected_count)
             self.assertEqual(model.mode_head[0].normalized_shape, (160,))
             self.assertEqual(model.mode_head[1].weight.shape, (64, 160))
@@ -255,14 +271,16 @@ class ModuleTests(unittest.TestCase):
             spectrum = mask_to_spectrum(x)
             self.assertEqual(spectrum.dtype, torch.complex64)
             model(spectrum).square().sum().backward()
-            return torch.cat([p.grad.flatten() for p in model.parameters()])
+            g = torch.cat([p.grad.flatten() for p in model.parameters()]).double()
+            self.assertTrue(torch.isfinite(g).all())
+            return g
         drifts = []
         for encoder in (ShiftInvariantG2Encoder, ShiftInvariantMultiBandG2Encoder):
             torch.manual_seed(42)
             model = encoder()
             ref = gradient(model, masks)
             self.assertTrue(torch.isfinite(ref).all() and ref.norm() > 0)
-            drift = max(((gradient(model, masks.roll(d, (-2, -1))) - ref).norm() / ref.norm()).item()
+            drift = max(max_relative(gradient(model, masks.roll(d, (-2, -1)))[None], ref[None])
                         for d in ((3, -5), (11, 9), (-7, 4)))
             drifts.append(drift)
         print("L2-002 worst parameter gradient drift legacy=%.9e multiband=%.9e" % tuple(drifts))
@@ -344,6 +362,7 @@ class ModuleTests(unittest.TestCase):
                               dc_mse_fraction=4 / 16.5).items():
             self.assertAlmostEqual(result[key], want, places=12)
         zero = metrics.spectral_mse_decomposition(image, image, band)
+        self.assertIs(zero.pop("zero_total_mse"), True)
         self.assertTrue(all(v == 0 for v in zero.values()))
         err = result["parseval_error"]
         self.assertLess(err, 1e-12)
@@ -376,9 +395,10 @@ class ModuleTests(unittest.TestCase):
         varied = metrics.gm_collapse_metrics(torch.tensor([[3., 4.], [-3., 4.]]))
         self.assertAlmostEqual(varied["gm_collapse_ratio"], 0.6)
 
+    @mock.patch.object(metadata, "_git", new=lambda *args: "")
     def test_synthetic_cli_checkpoint_history_and_full_split(self):
         observed_orders = []
-        with tempfile.TemporaryDirectory(dir=PLAN.parent) as tmp, redirect_stdout(io.StringIO()):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             base = Path(tmp)
             config = synthetic_data(base)
             common = ["--config", str(config), "--data-root", tmp, "--device", "cpu"]
@@ -393,6 +413,14 @@ class ModuleTests(unittest.TestCase):
                 self.assertEqual((log["cache_resized_in_ram"], log["effective_num_workers"]), (True, 0))
                 self.assertEqual(log["resist_head_type"], head)
                 observed_orders.append([row["epoch_order_sha256"] for row in log["history"]])
+                self.assertEqual(log["metric_precision"], "fp64")
+                paths = train.configured_manifests(config, log["effective_config"]["data"])
+                inputs = metadata.input_hashes(config, paths)
+                checked, _, hashes = metadata.audit_training(
+                    out, name, inputs, train.load_config(config), log["effective_config"]["model"],
+                    log["effective_config"], metadata.frozen_stems(paths, inputs))
+                self.assertEqual(checked, log)
+                self.assertEqual(hashes["epoch_evidence.jsonl"], log["epoch_evidence_sha256"])
                 checkpoint = out / f"{name}_best.pt"
                 saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
                 self.assertEqual(saved["model_cfg"]["resist_head_type"], head)
@@ -449,7 +477,9 @@ class ModuleTests(unittest.TestCase):
             donor = model.global_encoder(model.mask_spectrum(ds[j][0].unsqueeze(0)))
             with mock.patch.object(model.global_encoder, "forward", return_value=donor):
                 prediction = model(mask.unsqueeze(0))[0]
-            scores.append(metrics.nmse(prediction, target).item())
+            errors = (prediction.double() - target.double()).square().sum().item()
+            energy = target.double().square().sum().item()
+            scores.append(errors / (energy + 1e-12))
         self.assertAlmostEqual(diag["shuffled_nmse"], sum(scores) / len(scores), places=12)
         delta = diag["shuffled_nmse"] - result["metrics"]["nmse"]
         self.assertAlmostEqual(delta, diag["delta_nmse_on_shuffle"], places=12)
@@ -460,8 +490,9 @@ class ModuleTests(unittest.TestCase):
             self.assertGreater(abs(delta), 0)
             self.assertGreater(result["gm_collapse_diag"]["gm_collapse_ratio"], 0)
 
+    @mock.patch.object(metadata, "_git", new=lambda *args: "")
     def test_frozen_legacy_and_new_cli_overrides(self):
-        with tempfile.TemporaryDirectory(dir=PLAN.parent) as tmp, redirect_stdout(io.StringIO()):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             config = synthetic_data(Path(tmp))
             cfg = train.load_config(config)
             cfg["model"].pop("resist_head_type")
@@ -528,7 +559,9 @@ class ModuleTests(unittest.TestCase):
             self.assertEqual(line.count("$") % 2, 0)
             for literal in re.findall(r"\x60([^\x60]*)\x60", line):
                 self.assertNotRegex(literal, r"[$=]|\\(?:frac|sigma|times|Delta)")
-                if literal.startswith(("src/", "tests/", "configs/", "notebooks/", "scripts/", "00_", "02_", "05_", "06_")):
+                if literal.startswith(("00_", "06_Experiments/EXP-0004/manifests/")):
+                    continue  # Checked separately by test_frozen_plan_references.
+                if literal.startswith(("src/", "tests/", "configs/", "notebooks/", "scripts/", "02_", "05_", "06_")):
                     self.assertTrue((ROOT / literal).exists(), literal)
         self.assertFalse(display)
         rows = [[x.strip(" \x60$") for x in line.strip("|").split("|")]
@@ -558,6 +591,16 @@ class ModuleTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     check({**signed, key: bad})
 
+    @frozen_integration
+    def test_frozen_plan_references(self):
+        for literal in re.findall(r"`([^`]*)`", PLAN.read_text(encoding="utf-8")):
+            if literal.startswith(("00_", "06_Experiments/EXP-0004/manifests/")):
+                self.assertTrue((ROOT / literal).exists(), literal)
+
+    @mock.patch.object(train, "configured_manifests", new=lambda *a: {})
+    @mock.patch.object(evaluate, "configured_manifests", new=lambda *a: {})
+    @mock.patch.object(train, "run_metadata", new=lambda *a, **kw: {"git_sha": "a" * 40})
+    @mock.patch.object(evaluate, "run_metadata", new=lambda *a, **kw: {"git_sha": "a" * 40})
     def test_draft_plan_blocks_both_clis_before_data_access(self):
         # Substitute only the Plan bytes. Exercise the same validator even after the live Plan is frozen.
         draft = (b"---\nid: EXP-0005\ntype: experiment-plan\nlifecycle_status: draft\nexperiment_state: draft\n"
@@ -582,11 +625,14 @@ class ModuleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Phase C requires an approved"):
                 evaluate.evaluate_from_args(ev)
 
+    @frozen_integration
     def test_dispatch_binds_both_clis_to_matrix(self):
         pilot = pilot_metadata()
         with mock.patch.object(exp0005, "require_phase_c", return_value=exp0005.PLAN_SHA256) as approval:
+            digests = set()
             for spec in exp0005.MATRIX:
                 case = exp0005.case_identity(ROOT, spec, "a" * 40, exp0005.PLAN_SHA256, pilot)
+                digests.add(case.context["effective_config_sha256"])
                 path = ROOT / spec.config
                 manifests = train.configured_manifests(path, case.config["data"])
                 context = {metadata.EXP0005_COLAB_CONTEXT: json.dumps(case.context)}
@@ -598,6 +644,7 @@ class ModuleTests(unittest.TestCase):
                     exp0005.require_dispatch(path, {**case.provenance, "effective_config_sha256": "0" * 64})
                 with self.assertRaises(RuntimeError):
                     exp0005.require_dispatch(path, {**case.provenance, "variant": "unlisted"})
+            self.assertEqual(len(digests), 7)
             with self.assertRaises(RuntimeError):
                 exp0005.require_dispatch(ROOT / exp0005.MATRIX[0].config, case.provenance)
             approval.return_value = "c" * 64
@@ -648,6 +695,76 @@ class ModuleTests(unittest.TestCase):
                 exec(cells["exp0005-checkout"], ns)
         drive.mount.assert_not_called()
 
+    def test_synthetic_completion_and_disk_replay(self):
+        """Run all artifact checks on a full-sized synthetic history, without the frozen checkout."""
+        from tests.test_fd_gnn_physics import _fixture_training, _fixture_evaluation
+
+        spec = exp0005.MATRIX[0]
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), \
+                mock.patch.object(exp0005, "_verified_inputs", side_effect=self._synthetic_inputs):
+            folder = Path(tmp) / spec.variant
+            folder.mkdir()
+            cfg = train.load_config(ROOT / spec.config)
+            manifests = {}
+            for split, n in (("train", 1000), ("val", 200), ("test", 200)):
+                path = manifests[split] = folder / (split + ".csv")
+                cfg["data"][split + "_manifest"] = str(path)
+                path.write_text("stem,family_id\n" + "".join(
+                    f"{split}{i},{split}-family{i}\n" for i in range(n)), encoding="utf-8")
+            config = folder / "synthetic.json"
+            config.write_text(json.dumps(cfg), encoding="utf-8")
+            model_cfg = resolve_model_config(spec.model, cfg["model"], resist_head_type=spec.head)
+            effective = train.effective_training_config(cfg, model_cfg, model_name=spec.model)
+            context = dict(experiment_id="EXP-0005", stage=spec.stage, variant=spec.variant, seed=42,
+                           plan_sha256="b"*64, payload_sha256="c"*64,
+                           effective_config_sha256=metadata.effective_config_hash(effective))
+            provenance = dict(context, git_sha="a"*40, git_dirty=False, **metadata.input_hashes(config, manifests),
+                              rng_protocol="exp0004-v2", resist_head_type=spec.head)
+            keys = tuple((r["stem"], r["family_id"]) for r in metadata.read_manifest(manifests["test"])[0])
+            case = exp0005.Case(context, provenance, cfg, model_cfg, spec.model, len(keys), "fixture-1", keys)
+            model = build_model(spec.model, PupilFrequencyGraph(128, 16), model_cfg)
+            env = dict(torch_version="fixture", python_version="fixture", gpu_name="fixture L4", cuda_version="fixture")
+            common = dict(provenance, **env, model=spec.model, image_size=128, k_cut=16, target_channel="litho",
+                          num_parameters=count_parameters(model), resist_sigmoid_head=False,
+                          direct_cnn_activation=None, evaluation_precision="fp32", cache_resized_in_ram=True)
+            ledger = folder / "events.jsonl"
+            event = dict(run_id=case.run_id, identity=provenance)
+            running = json.dumps(dict(event, state="running", environment=env)) + "\n"
+            ledger.write_bytes(running.encode())
+            _fixture_training(folder, model, cfg, model_cfg, dict(provenance, **env), dict(common, amp_enabled=True),
+                              metadata.frozen_stems(manifests, provenance), True)
+            checkpoint = folder / f"{spec.model}_best.pt"
+            report = self._synthetic_report(case, checkpoint)
+            report.update(common, amp_enabled=False, cache_build_sec=0., cache_mb=25., total_wall_sec=1.)
+            report["metrics"].update(peak_vram_mb=12., latency_ms_per_img=1.,
+                                     latency_ms_per_img_by_batch={"1": 1., "16": 0.25})
+            path = folder / f"{spec.model}_test_eval.json"
+            _fixture_evaluation(path, report, provenance)
+            first = exp0005.validate_report(path, case)
+            self.assertEqual(first["audit_status"], "pending_completion")
+            self.assertEqual(len(first["sha256"]), 8)
+            self.assertNotIn("events.jsonl", first["sha256"])
+            with self.assertRaisesRegex(audit.EvidenceError, "completion"):
+                exp0005.validate_report(path, case, require_completed=True)
+            completed = json.dumps(dict(event, state="completed", sha256=first["sha256"])) + "\n"
+            ledger.write_bytes((running + completed).encode())
+            record = exp0005.validate_report(path, case, require_completed=True)
+            self.assertEqual(record["audit_status"], "verified_v2")
+            self.assertEqual(record["sha256"], first["sha256"])
+            exp0005._recheck_record(record, case)
+            for name in ("diagnostics.json", "epoch_evidence.jsonl", "artifact_index.json", checkpoint.name):
+                item = folder / name
+                data = item.read_bytes()
+                item.write_bytes(data + b" ")
+                with self.subTest(artifact=name), self.assertRaises(audit.EvidenceError):
+                    exp0005._recheck_record(record, case)
+                item.write_bytes(data)
+            for bad in (completed.replace(case.run_id, "wrong"), completed.replace(first["sha256"][path.name], "0"*64)):
+                ledger.write_bytes((running + bad).encode())
+                with self.assertRaisesRegex(audit.EvidenceError, "completion"):
+                    exp0005.validate_report(path, case)
+
+    @frozen_integration
     def test_notebook_gates_and_replay(self):
         nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
         self.assertEqual((nb["nbformat"], nb["nbformat_minor"], nb["metadata"]["colab"]["gpuType"]), (4, 5, "L4"))
@@ -686,7 +803,8 @@ class ModuleTests(unittest.TestCase):
             exec(cells["approval"], ns)
         ns["require_phase_c"].assert_not_called()
         fake.run.return_value.returncode = 0
-        with tempfile.TemporaryDirectory(dir=PLAN.parent) as tmp, redirect_stdout(io.StringIO()):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), \
+                mock.patch.object(exp0005, "_verified_inputs", side_effect=self._synthetic_inputs):
             ns["PILOT_WORK_DIR"] = ns["OUT_ROOT"] = Path(tmp)
             exec(cells["gate0"], ns)
             self.assertEqual([c.args[0][-1] for c in fake.run.call_args_list[-2:]],
@@ -756,10 +874,8 @@ class ModuleTests(unittest.TestCase):
             self.assertEqual(doc["comparison"]["rows"][0]["B16 ms/img"], 0.25)
             control = doc["runs"][0]["result"]["cross_mask_gm_shuffle_diag"]
             control["max_abs_diff"] = 0.01
-            invalid = exp0005.comparison(doc["runs"])
-            self.assertFalse(invalid["rows"][0]["Validity"])
-            self.assertFalse(invalid["checks"]["validity"])
-            self.assertTrue(all(v is None for k, v in invalid["checks"].items() if k != "validity"))
+            with self.assertRaises(audit.EvidenceError):
+                exp0005.comparison(doc["runs"])
             control["max_abs_diff"] = 0
             self.assertEqual(ns["display"].call_count, 2)
             self.assertIn("ShiftErr", ns["display"].call_args_list[0].args[0])
@@ -820,57 +936,59 @@ class ModuleTests(unittest.TestCase):
                   "torch_version": "fixture", "cuda_version": "fixture", "gpu_name": "fixture L4"}
         if module is train:
             self.assertTrue(args.cache_resized_in_ram and args.amp and args.no_early_stop)
-            effective = train.effective_training_config(case.config, case.model_cfg, model_name=spec.model)
-            folder = Path(args.output_dir)
-            best, last = [folder / f"{spec.model}_{suffix}.pt" for suffix in ("best", "last")]
-            for path, epoch in ((best, 1), (last, 50)):
-                train.save_checkpoint(path, model, epoch=epoch, model_name=args.model, model_cfg=case.model_cfg,
-                                      config=case.config, provenance=case.provenance, effective_config=effective,
-                                      val_metrics={"nmse": 0.2})
-            history = [dict(epoch=i, lr_used=0.0005 * (1 + math.cos(math.pi * (i - 1) / 50)),
-                            train_loss=0.1, val_nmse=0.2, epoch_order_sha256=f"{i:064x}")
-                       for i in range(1, 51)]
-            if spec.head != "none":
-                for row in history:
-                    row["resist_head_lr"] = row["lr_used"] * effective["train"]["resist_head_lr_mult"]
-            if spec.head == "anchored_sigmoid":
-                for row in history:
-                    row["resist_head"] = dict(scale=15.0, bias=-6.0, zero_response=0.0)
-            data = {
-                **common, "train_amp": True, "selection_precision": "fp32", "smoke_test": False,
-                "checkpoint_sha256": metadata.sha256_file(best), "last_checkpoint_sha256": metadata.sha256_file(last),
-                "best_epoch": 1, "best_val_nmse": 0.2, "diagnostic_epoch": 1, "cache_mb": 150.0,
-                "cache_build_sec": 0.01, "total_wall_sec": 1, "effective_num_workers": 0, "peak_vram_mb": 123,
-                "num_train_samples": 1000, "num_val_samples": 200, "epochs_completed": 50, "history": history,
-                "effective_config": effective, "early_stop_enabled": False, "early_stopped": False,
-            }
-            (folder / f"{spec.model}_train_metrics.json").write_text(json.dumps(data), encoding="utf-8")
+            from tests.test_fd_gnn_physics import _fixture_training
+            manifests = train.configured_manifests(Path(args.config), case.config["data"])
+            provenance = {**case.provenance, **{k: common[k] for k in metadata.ENVIRONMENT}}
+            _fixture_training(Path(args.output_dir), model, case.config, case.model_cfg, provenance, common,
+                              metadata.frozen_stems(manifests, case.provenance), True)
             return
         self.assertTrue(args.w3_sparse_diagnostic and args.cross_family_shuffle and not args.amp)
+        report = self._synthetic_report(case, args.checkpoint)
+        report.update(common, cache_build_sec=0.01, cache_mb=25.0, total_wall_sec=1.0)
+        report["metrics"].update(peak_vram_mb=12, latency_ms_per_img=1,
+                                 latency_ms_per_img_by_batch={"1": 1, "16": 0.25})
+        from tests.test_fd_gnn_physics import _fixture_evaluation
+        _fixture_evaluation(Path(args.out_json), report, case.provenance)
+
+
+    @staticmethod
+    def _synthetic_inputs(result, case):
+        # Identical pixels let this replay fixture exercise all frozen identities cheaply.
+        mask, target = torch.ones(128, 128), torch.full((128, 128), .5)
+        return tuple(evaluate._input(mask, target, s, f, "test", case.config["data"]["target_channel"])
+                     for s, f in case.test_keys)
+
+    def _synthetic_report(self, case, checkpoint):
+        class Repeated(list):
+            cache_bytes = 0
+            cache_build_sec = 0.
+
+        samples = Repeated((torch.ones(128, 128), torch.full((128, 128), .5), s) for s, _ in case.test_keys[:2])
+        samples.records = [dict(stem=s, family_id=f) for s, f in case.test_keys[:2]]
+        cfg = dict(case.config, experiment_id="synthetic", model=case.model_cfg, train={"num_workers": 0})
+        cli = ["--config", "synthetic", "--data-root", "synthetic", "--device", "cpu", "--checkpoint", str(checkpoint),
+               "--w3-sparse-diagnostic", "--cross-family-shuffle"]
+        with mock.patch.object(evaluate, "load_config", return_value=cfg), \
+                mock.patch.object(evaluate, "configured_manifests", return_value={"test": "synthetic"}), \
+                mock.patch.object(evaluate, "run_metadata", return_value={}), \
+                mock.patch.object(evaluate, "MetalSetDataset", return_value=samples):
+            report = evaluate.evaluate_from_args(evaluate.build_argparser().parse_args(cli))
+        # Only the per-mask observations are used to build this separate mock runner report.
+        self.assertEqual(report.pop("audit_status"), "legacy_unverified")
         stems, families = zip(*case.test_keys)
         donors = metrics.cross_family_donors(stems, families)
-        coverage = {"num_samples": 200, "worst_stem": stems[0]}
-        scores = dict(mse=0.125, nmse=0.2, dc_mse=0.025, ac_mse=0.1, contour_iou=0.91)
-        report = {
-            **common, "split": args.split, "num_samples": 200, "checkpoint_sha256": metadata.sha256_file(Path(args.checkpoint)),
-            "cache_build_sec": 0.01, "cache_mb": 25.0, "total_wall_sec": 1.0,
-            "per_mask_metrics": [dict(stem=s, family_id=f, **scores) for s, f in case.test_keys],
-            "metrics": dict(**scores, nmse_std=0, nmse_median=0.2, ssim=0.9, dc_mse_fraction=0.2, in_band_mse=0.1,
-                            out_of_band_mse=0.025, parseval_error=0, neg_fraction=0, spectral_rel_l2=0.5,
-                            sobel_grad_l1=0.2, contour_mae=0.1, max_hermitian_residual=0.0,
-                            radial_eq={str(i): 0.1 for i in range(33)}, peak_vram_mb=12, latency_ms_per_img=1,
-                            latency_ms_per_img_by_batch={"1": 1, "16": 0.25}),
-            "graph_diagnostics": coverage, "shifted_test_metrics": dict(coverage, nmse=0.2, shift_yx=[5, -7]),
-            "shift_equivariance_diag": dict(coverage, max_spatial_rel_l2=1e-7),
-            "global_phase_invariance_diag": dict(coverage, max_phase_rel_l2=1e-7),
-            "w3_sparse_diagnostic": dict(coverage, sparse_neg_fraction=0.2),
-            "gm_collapse_diag": metrics.gm_collapse_metrics(torch.zeros(200, 64)),
-            "cross_mask_gm_shuffle_diag": dict(num_samples=200, donor_by_stem={s: stems[j] for s, j in zip(stems, donors)},
-                                              mean_abs_diff=0, max_abs_diff=0, mean_rel_l2=0, unshuffled_mse=0.125,
-                                              shuffled_mse=0.125, unshuffled_nmse=0.2, shuffled_nmse=0.2,
-                                              delta_nmse_on_shuffle=0, rel_nmse_degradation=0),
-        }
-        Path(args.out_json).write_text(json.dumps(report), encoding="utf-8")
+        rows = [dict(report["per_mask_metrics"][0], stem=s, family_id=f, donor_stem=stems[j])
+                for (s, f), j in zip(case.test_keys, donors)]
+        spec = audit.AuditSpec("EXP-0005", "test", cfg["data"]["target_channel"], case.test_keys,
+                               (128, 128), True, True, case.model == "c2_g0", self._synthetic_inputs(None, case), 16, True)
+        scores = audit.canonical_scores(rows, spec)
+        report.update(experiment_id="EXP-0005", per_mask_metrics=rows, num_samples=len(rows),
+                      shifted_test_metrics=scores["shifted_test_metrics"], **audit.input_digests(rows))
+        report["metrics"].update(scores["metrics"])
+        report["cross_mask_gm_shuffle_diag"], report["gm_collapse_diag"] = audit.shuffle_summary(rows, spec)
+        for key in ("graph_diagnostics", "shift_equivariance_diag", "global_phase_invariance_diag", "w3_sparse_diagnostic"):
+            report[key].update(num_samples=len(rows), worst_stem=min(stems))
+        return report
 
 
 if __name__ == "__main__":

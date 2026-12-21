@@ -44,26 +44,49 @@ def validate_batch(masks: torch.Tensor, targets: torch.Tensor, stems: Sequence[s
 
 def _image_pair(pred: torch.Tensor, target: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     require_same_shape(pred, target, "prediction/target")
+    if pred.is_complex() or target.is_complex() or not pred.numel():
+        raise ValueError("Expected nonempty real images")
+    _require_finite(pred, "prediction")
+    _require_finite(target, "target")
     return _ensure_bhw(pred), _ensure_bhw(target)
+
+
+def _check_eps(eps: float) -> None:
+    if type(eps) not in (float, int) or not math.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be finite and positive")
+
+
+def per_mask_error_evidence(
+    pred: torch.Tensor, target: torch.Tensor, *, eps: float = 1e-12,
+) -> dict[str, torch.Tensor]:
+    """FP64 evaluation path. Range checks belong to the decoded-data boundary."""
+    _check_eps(eps)
+    p, t = (x.double() for x in _image_pair(pred, target))
+    squared = (p - t).square().sum((-2, -1))
+    energy = t.square().sum((-2, -1))
+    den = energy + eps
+    ratio = squared / den
+    _require_finite(torch.stack((squared, energy, den, ratio)), "per-mask error")
+    return dict(squared_error_sum_fp64=squared, target_energy_fp64=energy,
+                mse=squared / (p.size(-2) * p.size(-1)), nmse=ratio)
 
 
 def mse(pred: torch.Tensor, target: torch.Tensor, *, per_sample: bool = False) -> torch.Tensor:
     """Mean squared error over the spatial grid, averaged over the batch by default."""
     p, t = (x.float() for x in _image_pair(pred, target))
-    if per_sample:
-        return (p - t).square().mean(dim=(-2, -1))
-    return F.mse_loss(p, t)
+    loss = (p - t).square().mean(dim=(-2, -1)) if per_sample else F.mse_loss(p, t)
+    _require_finite(loss, "MSE loss")
+    return loss
 
 
 def nmse(
     pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-12, *, per_sample: bool = False
 ) -> torch.Tensor:
     """Per-sample normalized MSE averaged across batch."""
-    p, t = (x.float() for x in _image_pair(pred, target))
-    num = (p - t).square().sum(dim=(-2, -1))
-    den = t.square().sum(dim=(-2, -1)) + eps
-    values = num / den
-    return values if per_sample else values.mean()
+    values = per_mask_error_evidence(pred, target, eps=eps)["nmse"]
+    result = values if per_sample else values.mean()
+    _require_finite(result, "NMSE")
+    return result
 
 
 def _gaussian_kernel_1d(
@@ -118,25 +141,39 @@ def ssim(
     c2 = (k2 * data_range) ** 2
     num = (2.0 * mu_pt + c1) * (2.0 * sigma_pt + c2)
     den = (mu_p_sq + mu_t_sq + c1) * (sigma_p_sq + sigma_t_sq + c2)
-    ssim_map = (num / den.clamp_min(1e-12)).clamp(-1.0, 1.0)
+    _require_finite(num, "SSIM numerator")
+    _require_finite(den, "SSIM denominator")
+    ratio = num / den.clamp_min(1e-12)
+    _require_finite(ratio, "SSIM")
+    ssim_map = ratio.clamp(-1.0, 1.0)
     values = ssim_map.mean(dim=(1, 2, 3))
-    return (values if per_sample else values.mean()).float()
+    return values if per_sample else values.mean()
 
 
-def _contours(
-    p: torch.Tensor, t: torch.Tensor, threshold: Optional[float],
-) -> Tuple[torch.Tensor, torch.Tensor]:
+def contour_counts_per_mask(
+    pred: torch.Tensor, target: torch.Tensor, threshold: float | None = None,
+) -> dict[str, torch.Tensor]:
+    p, t = (x.double() for x in _image_pair(pred, target))
     if threshold is None:
-        threshold = 0.5 * (t.amin((-2, -1), keepdim=True) + t.amax((-2, -1), keepdim=True))
-    p_bin, t_bin = p >= threshold, t >= threshold
+        levels = (t.amin((-2, -1)) + t.amax((-2, -1))) * 0.5
+    else:
+        levels = t.new_full((len(t),), threshold)
+    _require_finite(levels, "contour threshold")
+    p_bin, t_bin = p >= levels[:, None, None], t >= levels[:, None, None]
     inter = (p_bin & t_bin).sum((-2, -1))
-    union = (p_bin | t_bin).sum((-2, -1)).clamp_min(1)
-    return (p_bin != t_bin).float().mean((-2, -1)), inter.float() / union
+    union = (p_bin | t_bin).sum((-2, -1))
+    empty = union == 0
+    if threshold is None and empty.any():
+        raise ValueError("Empty automatic contour union")
+    count = torch.full_like(inter, p.size(-2) * p.size(-1))
+    xor = union - inter
+    return dict(contour_threshold_fp64=levels, contour_inter=inter, contour_union=union,
+                contour_xor=xor, pixel_count=count, empty_union=empty,
+                contour_iou=inter.double() / union.clamp_min(1), contour_mae=xor.double() / count)
 
 
 def contour_iou_per_mask(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    p, t = _image_pair(pred, target)
-    return _contours(p.float(), t.float(), None)[1]
+    return contour_counts_per_mask(pred, target)["contour_iou"]
 
 
 def edge_contour_error(
@@ -146,7 +183,8 @@ def edge_contour_error(
     eps: float = 1e-8,
 ) -> Dict[str, float]:
     """Compute Sobel edge-gradient L1 error plus mid-threshold contour MAE & IoU."""
-    p, t = (x.float().unsqueeze(1) for x in _image_pair(pred, target))
+    _check_eps(eps)
+    p, t = (x.double().unsqueeze(1) for x in _image_pair(pred, target))
     dev, dtype = p.device, p.dtype
 
     kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=dtype, device=dev)
@@ -161,11 +199,12 @@ def edge_contour_error(
 
     g_p = torch.sqrt(gx_p.square() + gy_p.square() + eps * eps)
     g_t = torch.sqrt(gx_t.square() + gy_t.square() + eps * eps)
-    sobel_l1 = float(F.l1_loss(g_p, g_t).item())
-
-    mae, iou = _contours(p, t, threshold)
-    contour_mae = mae.mean().item()
-    contour_iou = iou.mean().item()
+    loss = F.l1_loss(g_p, g_t)
+    _require_finite(loss, "Sobel")
+    sobel_l1 = loss.item()
+    counts = contour_counts_per_mask(pred, target, threshold)
+    contour_mae = counts["contour_mae"].mean().item()
+    contour_iou = counts["contour_iou"].mean().item()
 
     return {
         "sobel_grad_l1": sobel_l1,
@@ -179,19 +218,17 @@ def _spectral_error(
     pred: torch.Tensor, target: torch.Tensor, eps: float,
 ) -> Tuple[torch.Tensor, float]:
     """Share the exact FFT and per-image reduction between validation and reporting."""
-    p, t = (x.float() for x in _image_pair(pred, target))
-    p_hat = spectrum_from_intensity(p)
-    t_hat = spectrum_from_intensity(t)
-    diff_mag = (p_hat - t_hat).abs()
-    rel_l2 = float(
-        (
-            torch.sqrt(diff_mag.square().sum(dim=(-2, -1)))
-            / torch.sqrt(t_hat.abs().square().sum(dim=(-2, -1))).clamp_min(eps)
-        )
-        .mean()
-        .item()
-    )
-    return diff_mag, rel_l2
+    _check_eps(eps)
+    p, t = (x.double() for x in _image_pair(pred, target))
+    diff_mag = spectrum_from_intensity(p - t).abs()
+    target_mag = spectrum_from_intensity(t).abs()
+    num = diff_mag.square().sum((-2, -1)).sqrt()
+    den = target_mag.square().sum((-2, -1)).sqrt().clamp_min(eps)
+    ratio = num / den
+    _require_finite(torch.stack((num, den, ratio)), "spectral L2")
+    mean = ratio.mean()
+    _require_finite(mean, "mean spectral L2")
+    return diff_mag, mean.item()
 
 
 def spectral_rel_l2(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-12) -> float:
@@ -212,7 +249,7 @@ def diff_freq_error(
     qy = torch.arange(h, device=dev) - (h // 2)
     qx = torch.arange(w, device=dev) - (w // 2)
     qyy, qxx = torch.meshgrid(qy, qx, indexing="ij")
-    q_rad = torch.sqrt(qyy.float().square() + qxx.float().square())
+    q_rad = torch.sqrt(qyy.double().square() + qxx.double().square())
 
     q_cap = int(max_q) if max_q is not None else min(h, w) // 4
     low_mask = q_rad <= max(q_cap / 3.0, 2.0)
@@ -261,13 +298,43 @@ def difference_set_mask(coords_yx: torch.Tensor, grid_size: Tuple[int, int]) -> 
     return support
 
 
+def spectral_ring_evidence(
+    pred: torch.Tensor, target: torch.Tensor, support: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """All rounded radii, including the corners beyond the plotted range."""
+    p, t = (x.double() for x in _image_pair(pred, target))
+    h, w = p.shape[-2:]
+    if support.shape != (h, w) or support.dtype != torch.bool or not support[h // 2, w // 2]:
+        raise ValueError("K-K support must be a boolean grid and include DC")
+    y = torch.arange(h, device=p.device, dtype=torch.float64) - h // 2
+    x = torch.arange(w, device=p.device, dtype=torch.float64) - w // 2
+    radii = (y[:, None].square() + x.square()).sqrt().round().long().flatten()
+    mag = spectrum_from_intensity(p - t).abs().flatten(1)
+    energy = mag.square()
+    _require_finite(energy, "ring energy")
+    n = int(radii.max()) + 1
+    index = radii.expand(len(p), -1)
+
+    def bins(values):
+        return values.new_zeros((len(p), n)).scatter_add_(1, index, values)
+
+    inside = support.flatten().expand_as(mag)
+    count = bins(torch.ones_like(index))
+    count_in = bins(inside.long())
+    amp, power = bins(mag), bins(energy)
+    result = dict(count=count, abs_sum=amp, energy=power, in_count=count_in,
+                  out_count=count - count_in, in_energy=bins(energy * inside),
+                  out_energy=bins(energy * ~inside), radial_eq=amp / count.clamp_min(1))
+    for key, value in result.items():
+        _require_finite(value, key)
+    return result
+
+
 def spectral_mse_decomposition(
     pred: torch.Tensor, target: torch.Tensor, support: torch.Tensor, *, per_sample: bool = False,
 ) -> Dict[str, Any]:
     """Two independent partitions of spatial MSE. The exact in-band set includes DC."""
     p, t = _image_pair(pred, target)
-    if p.is_complex() or t.is_complex():
-        raise ValueError("Spectral MSE requires real images")
     if support.shape != p.shape[-2:] or support.dtype != torch.bool:
         raise ValueError("K-K support must be an H by W boolean mask")
     if not support[support.size(0) // 2, support.size(1) // 2]:
@@ -284,15 +351,23 @@ def spectral_mse_decomposition(
     inside = energy.masked_fill(~support, 0).sum((-2, -1))
     outside = energy.masked_fill(support, 0).sum((-2, -1))
     error = torch.maximum((dc + ac - spatial).abs(), (inside + outside - spatial).abs())
-    if not torch.isfinite(error).all() or (error > 1e-12 * (1 + spatial)).any():
+    _require_finite(torch.stack((spatial, dc, ac, inside, outside, error)), "Parseval")
+    if (error > 1e-12).any() or (error > 1e-12 * spatial).any():
         raise FloatingPointError("Parseval check failed")
     parts = dict(mse=spatial, dc_mse=dc, ac_mse=ac, in_band_mse=inside, out_of_band_mse=outside)
+    raw = dc / torch.where(spatial > 0, spatial, 1.0)
+    if (raw > 1 + 32 * torch.finfo(torch.float64).eps).any():
+        raise FloatingPointError("DC exceeds total MSE")
     if per_sample:
-        return {**parts, "dc_mse_fraction": dc / torch.where(spatial > 0, spatial, 1.0),
-                "parseval_error": error}
+        return {**parts, "dc_mse_fraction": raw.clamp_max(1), "dc_mse_fraction_raw": raw,
+                "zero_total_mse": spatial == 0, "parseval_error": error}
     means = {name: values.mean().item() for name, values in parts.items()}
-    return {**means, "dc_mse_fraction": means["dc_mse"] / means["mse"] if means["mse"] else 0.0,
-            "parseval_error": error.max().item()}
+    if not all(math.isfinite(v) for v in means.values()):
+        raise FloatingPointError("Non-finite spectral mean")
+    total = math.fsum(spatial.tolist())
+    ratio = math.fsum(dc.tolist()) / total if total else 0.0
+    return {**means, "dc_mse_fraction": min(1.0, ratio), "dc_mse_fraction_raw": ratio,
+            "zero_total_mse": not total, "parseval_error": error.max().item()}
 
 
 def cross_family_donors(stems: Sequence[str], family_ids: Sequence[str]) -> List[int]:
@@ -321,30 +396,48 @@ def gm_collapse_metrics(descriptors: torch.Tensor) -> Dict[str, float]:
         raise ValueError("Expected real descriptors of shape (B,d_g)")
     g = descriptors.double()
     _require_finite(g, "g_M")
-    norm = g.norm(dim=1).mean().item()
+    norms = g.norm(dim=1)
+    _require_finite(norms, "descriptor norms")
+    norm = norms.mean().item()
     std = g.std(dim=0, unbiased=False).norm().item()
+    if not all(math.isfinite(v) for v in (norm, std, std / (norm + 1e-12))):
+        raise ValueError("Non-finite descriptor statistics")
     return {"gm_mean_l2_norm": norm, "gm_inter_mask_std_l2": std,
             "gm_collapse_ratio": std / (norm + 1e-12)}
 
 
 def _require_finite(x: torch.Tensor, label: str) -> None:
+    if not x.numel():
+        raise ValueError(f"Empty {label}")
     if not torch.isfinite(x).all():
         raise ValueError(f"Non-finite value in {label} (NaN or Inf)")
 
 
-def _max_relative_l2(actual: torch.Tensor, expected: torch.Tensor, eps: float, label: str) -> float:
-    """Only return finite scalars to the across-transform max/mean reductions."""
+def _relative_l2(actual, expected, eps, label):
+    _check_eps(eps)
     require_same_shape(actual, expected, label)
     _require_finite(actual, label)
     _require_finite(expected, f"{label} reference")
-    batch = expected.shape[0]
-    num = torch.linalg.vector_norm((actual - expected).reshape(batch, -1), dim=1)
-    den = torch.linalg.vector_norm(expected.reshape(batch, -1), dim=1).clamp_min(eps)
-    rel = num / den
-    # Even finite inputs can overflow a norm. An infinite denominator can
-    # otherwise turn a nonzero error into a seemingly perfect zero.
-    _require_finite(torch.stack((num, den, rel)), f"{label} relative L2")
-    return float(rel.max().item())
+    dtype = torch.complex128 if actual.is_complex() or expected.is_complex() else torch.float64
+    ref = expected.to(dtype)
+    delta = actual.to(dtype) - ref
+    num = torch.linalg.vector_norm(delta.reshape(len(ref), -1), dim=1)
+    norm = torch.linalg.vector_norm(ref.reshape(len(ref), -1), dim=1)
+    ratio = num / norm.clamp_min(eps)
+    _require_finite(torch.stack((num, norm, ratio)), f"{label} relative L2")
+    return ratio, num, norm
+
+
+def _max_relative_l2(actual: torch.Tensor, expected: torch.Tensor, eps: float, label: str) -> float:
+    return _relative_l2(actual, expected, eps, label)[0].max().item()
+
+
+def _observe(rows, key, actual, expected, eps, label):
+    ratio, num, norm = _relative_l2(actual, expected, eps, label)
+    if rows:
+        for row, values in zip(rows, torch.stack((ratio, num, norm), 1).tolist()):
+            row[key + "_rel_l2"], row[key + "_error_norm"], row[key + "_reference_norm"] = values
+    return ratio.max().item()
 
 
 def _finite_max(values: torch.Tensor | Sequence[float], label: str) -> float:
@@ -355,26 +448,43 @@ def _finite_max(values: torch.Tensor | Sequence[float], label: str) -> float:
     return float(values.max().item())
 
 
+DIAGNOSTIC_SHIFTS = ((3, -5), (-7, 4), (11, 9), (1, 0), (0, 1))
+DIAGNOSTIC_PHASES = (0.73, math.pi)
+
+
 @torch.no_grad()
 def shift_equivariance_error(
     model: nn.Module,
     mask: torch.Tensor,
-    shifts: Sequence[Tuple[int, int]] = ((3, -5), (-7, 4), (11, 9)),
+    shifts: Sequence[Tuple[int, int]] = DIAGNOSTIC_SHIFTS,
     eps: float = 1e-12,
-) -> Dict[str, float]:
+    return_observations: bool = False,
+) -> Dict[str, Any]:
     """Measure exact 1*Delta spatial/spectral shift-equivariance and 0*Delta mode invariance."""
     was_training = model.training
     model.eval()
     try:
         m = _ensure_bhw(mask)
         _require_finite(m, "shift input")
+        _check_eps(eps)
+        if not shifts or any(len(d) != 2 or any(type(v) != int for v in d) for d in shifts):
+            raise ValueError("Expected nonempty integer shifts")
+        observations = [[] for _ in m]
         h, w = m.shape[-2], m.shape[-1]
         I_0 = model(m)
         require_same_shape(I_0, m, "shift prediction/mask")
-        I_0_hat = spectrum_from_intensity(I_0)
-        require_same_shape(I_0_hat, m, "shift spectrum/mask")
+        _require_finite(I_0, "shift spatial reference")
+        if I_0.is_complex():
+            raise ValueError("Expected real images")
+        has_spectrum = hasattr(model, "forward_from_spectrum")
+        if has_spectrum:
+            I_0_hat = spectrum_from_intensity(I_0.double())
+            _require_finite(I_0_hat, "shift spectral reference")
+            require_same_shape(I_0_hat, m, "shift spectrum/mask")
         has_modes = hasattr(model, "predict_modes")
         b_0 = model.predict_modes(m) if has_modes else None
+        if has_modes:
+            _require_finite(b_0, "shift modes reference")
         if b_0 is not None and b_0.shape[0] != len(m):
             raise ValueError("Shift modes batch size mismatch")
 
@@ -388,30 +498,31 @@ def shift_equivariance_error(
         for dy, dx in shifts:
             m_s = torch.roll(m, shifts=(dy, dx), dims=(-2, -1))
             I_s = model(m_s)
+            if I_s.is_complex():
+                raise ValueError("Expected real images")
             I_exp = torch.roll(I_0, shifts=(dy, dx), dims=(-2, -1))
 
             label = f"shift {(dy, dx)}"
-            spatial_errs.append(_max_relative_l2(I_s, I_exp, eps, f"{label} spatial"))
+            rows = [dict(shift_yx=[dy, dx]) for _ in m] if return_observations else []
+            spatial_errs.append(_observe(rows, "spatial", I_s, I_exp, eps, f"{label} spatial"))
+            if has_spectrum:
+                I_s_hat = spectrum_from_intensity(I_s.double())
+                phase = -2.0 * math.pi * (qy * dy / h + qx * dx / w)
+                ramp = torch.complex(torch.cos(phase), torch.sin(phase))
+                spectral_errs.append(_observe(rows, "spectral", I_s_hat, ramp * I_0_hat,
+                                               eps, f"{label} spectral"))
+            if has_modes:
+                mode_errs.append(_observe(rows, "mode", model.predict_modes(m_s), b_0, eps, f"{label} modes"))
+            for items, row in zip(observations, rows):
+                items.append(row)
 
-            I_s_hat = spectrum_from_intensity(I_s)
-            phase = -2.0 * math.pi * (qy * float(dy) / float(h) + qx * float(dx) / float(w))
-            ramp = torch.complex(torch.cos(phase), torch.sin(phase)).to(I_0_hat.dtype)
-            I_hat_exp = ramp * I_0_hat
-            spectral_errs.append(_max_relative_l2(I_s_hat, I_hat_exp, eps, f"{label} spectral"))
-
-            if has_modes and b_0 is not None:
-                b_s = model.predict_modes(m_s)
-                mode_errs.append(_max_relative_l2(b_s, b_0, eps, f"{label} modes"))
-
-        out = {
-            "max_spatial_rel_l2": _finite_max(spatial_errs, "shift spatial") if spatial_errs else 0.0,
-            "mean_spatial_rel_l2": sum(spatial_errs) / max(len(spatial_errs), 1),
-            "max_spectral_rel_l2": _finite_max(spectral_errs, "shift spectral") if spectral_errs else 0.0,
-            "mean_spectral_rel_l2": sum(spectral_errs) / max(len(spectral_errs), 1),
-        }
-        if mode_errs:
-            out["max_mode_rel_l2"] = _finite_max(mode_errs, "shift modes")
-            out["mean_mode_rel_l2"] = sum(mode_errs) / len(mode_errs)
+        out = {}
+        for name, values in (("spatial", spatial_errs), ("spectral", spectral_errs), ("mode", mode_errs)):
+            if values:
+                out[f"max_{name}_rel_l2"] = _finite_max(values, "shift " + name)
+                out[f"mean_{name}_rel_l2"] = math.fsum(values) / len(values)
+        if return_observations:
+            out["shift_observations"] = observations
         return out
     finally:
         model.train(was_training)
@@ -421,46 +532,56 @@ def shift_equivariance_error(
 def global_phase_invariance_error(
     model: nn.Module,
     mask: torch.Tensor,
-    phases: Sequence[float] = (0.73, math.pi),
+    phases: Sequence[float] = DIAGNOSTIC_PHASES,
     eps: float = 1e-12,
-) -> Dict[str, float]:
+    return_observations: bool = False,
+) -> Dict[str, Any]:
     """Measure global-phase invariance A -> e^{i phi_0} A and polarity flip M -> -M."""
     was_training = model.training
     model.eval()
     try:
         m = _ensure_bhw(mask)
         _require_finite(m, "phase input")
-        A_0 = getattr(model, "mask_spectrum", mask_to_spectrum)(m)
-        _require_finite(A_0, "phase spectrum")
+        _check_eps(eps)
+        if not phases or any(type(phi) not in (float, int) or not math.isfinite(phi) for phi in phases):
+            raise ValueError("Non-finite or empty phase angles")
         I_0 = model(m)
         require_same_shape(I_0, m, "phase prediction/mask")
+        _require_finite(I_0, "polarity reference")
+        observations = [[] for _ in m]
+        phase_linfs, phase_rel_l2s, mode_rel_l2s = [], [], []
 
-        # Always test real polarity flip M -> -M (phi_0 = pi)
-        I_neg = model(-m)
-        neg_rel_l2 = _max_relative_l2(I_neg, I_0, eps, "polarity flip")
-        neg_linf = _finite_max((I_neg - I_0).abs(), "polarity flip Linf")
+        def observe(pred, transform, label, modes=None):
+            rows = [dict(transform=transform) for _ in m] if return_observations else []
+            phase_rel_l2s.append(_observe(rows, "phase", pred, I_0, eps, label))
+            if pred.is_complex() or I_0.is_complex():
+                raise ValueError("Expected real images")
+            diff = (pred.double() - I_0.double()).abs()
+            phase_linfs.append(_finite_max(diff, f"{label} Linf"))
+            if modes is not None:
+                mode_rel_l2s.append(_observe(rows, "mode", modes, b_0, eps, f"{label} modes"))
+            if rows:
+                for items, row, linf in zip(observations, rows, diff.flatten(1).amax(1).tolist()):
+                    items.append(dict(row, linf=linf))
 
-        phase_linfs = [neg_linf]
-        phase_rel_l2s = [neg_rel_l2]
-        mode_rel_l2s = []
-
+        observe(model(-m), "polarity", "polarity flip")
+        neg_linf, neg_rel_l2 = phase_linfs[0], phase_rel_l2s[0]
         if hasattr(model, "forward_from_spectrum"):
-            b_0 = model.predict_modes_from_spectrum(A_0) if hasattr(model, "predict_modes_from_spectrum") else None
-            if b_0 is not None and b_0.shape[0] != len(m):
-                raise ValueError("Phase modes batch size mismatch")
+            A_0 = getattr(model, "mask_spectrum", mask_to_spectrum)(m)
+            _require_finite(A_0, "phase spectrum")
+            b_0 = None
+            if hasattr(model, "predict_modes_from_spectrum"):
+                b_0 = model.predict_modes_from_spectrum(A_0)
+                _require_finite(b_0, "phase modes reference")
+                if b_0.shape[0] != len(m):
+                    raise ValueError("Phase modes batch size mismatch")
             for phi in phases:
-                if not math.isfinite(phi):
-                    raise ValueError(f"Non-finite phase angle: {phi}")
                 label = f"phase {phi}"
-                rot = complex(math.cos(phi), math.sin(phi))
-                A_rot = A_0 * rot
+                A_rot = A_0 * complex(math.cos(phi), math.sin(phi))
                 _require_finite(A_rot, f"{label} spectrum")
-                I_rot = model.forward_from_spectrum(A_rot)
-                phase_rel_l2s.append(_max_relative_l2(I_rot, I_0, eps, label))
-                phase_linfs.append(_finite_max((I_rot - I_0).abs(), f"{label} Linf"))
-                if b_0 is not None:
-                    b_rot = model.predict_modes_from_spectrum(A_rot)
-                    mode_rel_l2s.append(_max_relative_l2(b_rot, b_0, eps, f"{label} modes"))
+                rotated = model.forward_from_spectrum(A_rot)
+                modes = model.predict_modes_from_spectrum(A_rot) if b_0 is not None else None
+                observe(rotated, phi, label, modes)
 
         out = {
             "polarity_flip_linf": neg_linf,
@@ -470,6 +591,8 @@ def global_phase_invariance_error(
         }
         if mode_rel_l2s:
             out["max_mode_phase_rel_l2"] = _finite_max(mode_rel_l2s, "phase modes")
+        if return_observations:
+            out["phase_observations"] = observations
         return out
     finally:
         model.train(was_training)
@@ -477,11 +600,15 @@ def global_phase_invariance_error(
 
 def physical_validity_diagnostics(intensity: torch.Tensor) -> Dict[str, float]:
     """Report Hermitian residual, negative intensity fraction, and min/max intensity."""
-    x = _ensure_bhw(intensity).float()
+    if intensity.is_complex():
+        raise ValueError("Expected real images")
+    x = _ensure_bhw(intensity).double()
+    _require_finite(x, "intensity")
     x_hat = spectrum_from_intensity(x)
-    return {
-        "min_intensity": float(x.min().item()),
-        "max_intensity": float(x.max().item()),
-        "neg_fraction": float((x < 0.0).float().mean().item()),
-        "hermitian_residual": float(hermitian_residual(x_hat).item()),
-    }
+    _require_finite(x_hat, "intensity spectrum")
+    residual = hermitian_residual(x_hat)
+    _require_finite(residual, "Hermitian residual")
+    negative = int((x < 0).sum())
+    return dict(min_intensity=x.min().item(), max_intensity=x.max().item(),
+                negative_pixel_count=negative, pixel_count=x.numel(),
+                neg_fraction=negative / x.numel(), hermitian_residual=residual.item())
