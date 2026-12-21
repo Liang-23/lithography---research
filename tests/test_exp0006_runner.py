@@ -17,6 +17,7 @@ from unittest import mock
 import torch
 
 from fd_gnn import audit_invariants as audit, evaluate, exp0006 as e, run_metadata as meta, train
+from fd_gnn.layers import ZeroInitLinear
 
 
 APPROVAL_REF = ("Project lead explicit chat approval on 2026-12-21 authorizing EXP-0006 Plan freeze "
@@ -81,6 +82,94 @@ class RunnerTests(unittest.TestCase):
         x = torch.rand(2, 16, 16)
         self.assertTrue(torch.equal(b0.mask_spectrum(x), e.mask_to_spectrum(x.double()).to(torch.complex64)))
         torch.testing.assert_close(b0(x), b0.forward_from_spectrum(b0.mask_spectrum(x)))
+
+    def test_cuda_inference_settings_are_scoped(self):
+        # Exercise flag management without allocating CUDA storage on CPU-only hosts.
+        def flags():
+            return (torch.get_deterministic_debug_mode(), torch.backends.cudnn.deterministic,
+                    torch.backends.cudnn.benchmark, torch.backends.cudnn.allow_tf32)
+
+        original = flags()
+        self.addCleanup(torch.set_deterministic_debug_mode, original[0])
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+        self.addCleanup(setattr, torch.backends.cudnn, "allow_tf32", original[3])
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
+            device = train.resolve_device("cuda", exp6=True)
+            self.assertEqual(os.environ["CUBLAS_WORKSPACE_CONFIG"], ":4096:8")
+            os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
+            train.resolve_device("cuda", exp6=True)
+            self.assertEqual(os.environ["CUBLAS_WORKSPACE_CONFIG"], ":16:8")
+        for previous in (0, 1, 2):
+            torch.set_deterministic_debug_mode(previous)
+            before = flags()
+            with train._audit_inference(device, enabled=False):
+                self.assertEqual(flags(), before)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with train._audit_inference(device, enabled=True):
+                    self.assertEqual(flags(), (2, True, False, False))
+                    raise RuntimeError("interrupted")
+            self.assertEqual(flags(), before)
+
+    @torch.no_grad()
+    def test_validation_and_donor_replay_across_matrix(self):
+        class Samples(list):
+            records = [dict(stem=s, family_id="family-" + s) for s in ("a", "b")]
+
+        rng = torch.Generator().manual_seed(3601)
+        samples = Samples((torch.rand(128, 128, generator=rng), torch.rand(128, 128, generator=rng), s)
+                          for s in ("a", "b"))
+        keys = tuple((r["stem"], r["family_id"]) for r in samples.records)
+        graph = e.PupilFrequencyGraph(128, 16)
+        support = evaluate.difference_set_mask(graph.coords_yx, graph.grid_size)
+        loader = torch.utils.data.DataLoader(samples, batch_size=2)
+        device = train.resolve_device("auto", exp6=True)
+        for spec in e.MATRIX + e.BASELINES:
+            with self.subTest(variant=spec.variant), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(42)
+                cfg, model_cfg, _ = e._config(e.ROOT, spec, 42)
+                model = e.build_case_model(spec.model, graph, model_cfg).eval()
+                has_context, constant = spec.model.startswith("c2_"), spec.model == "c2_g0"
+                # Nonzero modulation exercises graph, mode, readout and closure replay.
+                for module in model.modules():
+                    if isinstance(module, ZeroInitLinear):
+                        module.weight.normal_(std=.01)
+                if constant:
+                    model.global_encoder.g_const.uniform_(-.12, .12)
+                model.to(device)
+                channel = cfg["data"]["target_channel"]
+                contract = audit.AuditSpec(e.ID, "val", channel, keys, graph.grid_size,
+                                           spec.model != "direct_cnn", has_context, constant)
+                selected = train.validation_rows(model, loader, device, cpu_scores=True)
+                rows = []
+                with train._audit_inference(device, enabled=True):
+                    if has_context:
+                        bank, donors = evaluate._donor_bank(model, samples, device)
+                    for i, (mask, target, stem) in enumerate(samples):
+                        pred, aux = train._single_prediction(model, mask[None].to(device))
+                        row = evaluate.build_mask_evidence(pred[0], target, mask, stem=stem, family_id=keys[i][1],
+                                                           split="val", target_channel=channel, support=support)
+                        for key in audit.BASE[:2]:
+                            self.assertEqual(row[key + "_hex"], selected[i][key + "_hex"])
+                        rows.append(row)
+                        if has_context:
+                            with mock.patch.object(evaluate, "_shuffle_scores", wraps=evaluate._shuffle_scores) as score:
+                                evaluate._record_shuffle(model, row, pred, target[None], aux, bank, donors)
+                            original, intervention, _ = score.call_args.args
+                            self.assertEqual(original.shape, (1, 128, 128))
+                            if constant:
+                                self.assertTrue(torch.equal(original.view(torch.uint8), intervention.view(torch.uint8)))
+                                self.assertEqual(row["shuffle"]["shuffled_squared_error_sum_fp64_hex"],
+                                                 row["squared_error_sum_fp64_hex"])
+                self.assertEqual(audit.selection_key(rows), audit.selection_key(selected))
+                shuffle, gm = audit.shuffle_summary(rows, contract)
+                if constant:
+                    self.assertEqual(gm["gm_inter_mask_std_l2"], 0.)
+                    self.assertEqual(shuffle["max_abs_diff"], 0.)
+                elif has_context:
+                    self.assertGreater(shuffle["max_abs_diff"], 0.)
+                else:
+                    self.assertEqual(shuffle, {"status": "not_applicable"})
 
     def test_sota_single_switch(self):
         anchor = synthetic_case(e.MATRIX[1])

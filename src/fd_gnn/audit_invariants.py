@@ -483,7 +483,9 @@ def shuffle_summary(rows, spec):
                      and relative == 0, "Zero difference changed score")
     gm = descriptor_statistics(vectors)
     n = len(rows)
-    mean_abs = _mean(d["mean_abs_diff"] for d in diffs)
+    # Round once. Rounding the sum before division can put the mean above
+    # every observation, even for identical inputs, violating the strict bound.
+    mean_abs = float(statistics.mean(d["mean_abs_diff"] for d in diffs))
     peak = max(d["max_abs_diff"] for d in diffs)
     mse = _mean(r[BASE[0]]/p for r in rows)
     shuffled = _mean(d[SHUFFLE_BASE[1]]/p for d in diffs)
@@ -512,8 +514,9 @@ def validate_shuffle(report: dict, spec: AuditSpec) -> None:
         for key in ("gm_mean_l2_norm", "gm_inter_mask_std_l2", "gm_collapse_ratio"):
             _require(gm[key] == descriptors[key], "Inconsistent descriptor statistics")
         if shuffle["max_abs_diff"] == 0:
-            _require(observed["delta_nmse_on_shuffle"] == observed["rel_nmse_degradation"] == 0,
-                     "Zero intervention with nonzero degradation")
+            _require(all(observed[k] == 0 for k in ("mean_abs_diff", "max_abs_diff", "mean_rel_l2",
+                                                     "delta_nmse_on_shuffle", "rel_nmse_degradation")),
+                     "Zero intervention with nonzero difference or degradation")
         for key in ("mean_abs_diff", "max_abs_diff", "mean_rel_l2", "shuffled_mse", "shuffled_nmse"):
             _num(observed[key], key)
     else:

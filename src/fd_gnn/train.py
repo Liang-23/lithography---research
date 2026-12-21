@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -49,7 +51,7 @@ from .metrics import (
     validate_batch,
 )
 from .models import (
-    DIRECT_CNN_ACTIVATIONS, MODEL_NAMES, RESIST_HEAD_TYPES, ResistSigmoidHead,
+    DIRECT_CNN_ACTIVATIONS, MODEL_NAMES, RESIST_HEAD_TYPES, FDGNNModel, ResistSigmoidHead,
     build_model, count_parameters, resolve_exp0006_model_config, resolve_model_config, resolve_resist_head_type,
 )
 from .run_metadata import (
@@ -275,14 +277,43 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def resolve_device(device_arg: str) -> torch.device:
+def resolve_device(device_arg: str, *, exp6: bool = False) -> torch.device:
     if device_arg == "auto":
         device_arg = "cuda" if torch.cuda.is_available() else "cpu"
     if device_arg.startswith("cuda"):
+        if exp6:
+            # cuBLAS reads this when creating its first handle, before the first
+            # validation pass. Respect an explicitly configured workspace.
+            os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         # Disabling autocast alone does not prevent TF32 in the G2 convolutions.
         torch.set_float32_matmul_precision("highest")
         torch.backends.cudnn.allow_tf32 = False
     return torch.device(device_arg)
+
+
+@contextmanager
+def _audit_inference(device, *, enabled):
+    """Replay CUDA index_add and convolutions consistently, including on donor swaps."""
+    if not enabled or device.type != "cuda":
+        yield
+        return
+    previous = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(True)
+        with torch.backends.cudnn.flags(enabled=torch.backends.cudnn.enabled, benchmark=False,
+                                        deterministic=True, allow_tf32=False):
+            yield
+    finally:
+        torch.set_deterministic_debug_mode(previous)
+
+
+def _single_prediction(model, mask):
+    """Use identical forward shapes and auxiliary outputs for selection and replay."""
+    if len(mask) != 1:
+        raise ValueError("Expected one evaluation mask")
+    if isinstance(model, FDGNNModel) and model.global_encoder is not None:
+        return model(mask, return_aux=True)
+    return model(mask), None
 
 
 def resolve_manifest_path(cfg_path: Path, rel_or_abs: str) -> Path:
@@ -370,19 +401,22 @@ def validation_rows(model, loader, device, *, use_amp=False, cpu_scores=False) -
     """One FP32 graph per image. Loader partitioning never selects a kernel shape."""
     model.eval()
     rows = []
-    with torch.amp.autocast(device.type, enabled=False):
+    with _audit_inference(device, enabled=cpu_scores), torch.amp.autocast(device.type, enabled=False):
         for masks, targets, stems in loader:
             validate_batch(masks, targets, stems)
             masks = masks.to(device, dtype=torch.float32, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             for i, stem in enumerate(stems):
                 mask, target = masks[i:i+1], targets[i:i+1]
-                pred = model(mask)
+                pred = _single_prediction(model, mask)[0] if cpu_scores else model(mask)
                 require_same_shape(pred, mask, "validation prediction/mask")
                 if not torch.isfinite(pred).all():
                     raise FloatingPointError("Non-finite validation prediction")
                 # EXP-0006 must reproduce the exact FP64 reduction in build_mask_evidence.
-                row, = _error_rows(pred.cpu(), target.cpu(), [stem]) if cpu_scores else _error_rows(pred, target, [stem])
+                if cpu_scores:
+                    row, = _error_rows(pred.cpu().contiguous(), target.cpu().contiguous(), [stem])
+                else:
+                    row, = _error_rows(pred, target, [stem])
                 pv = physical_validity_diagnostics(pred)
                 row.update(pixels=pred.numel(), ssim=ssim(pred, target).item(),
                            spectral_rel_l2=spectral_rel_l2(pred, target),
@@ -521,7 +555,7 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
     seed = int(args.seed if args.seed is not None else train_cfg.get("seed", 42))
     seed_everything(seed)
-    device = resolve_device(args.device)
+    device = resolve_device(args.device, exp6=exp6)
     use_amp = bool(args.amp and device.type == "cuda")
     manifests = case.manifests if exp6 else configured_manifests(cfg_path, data_cfg)
     provenance = run_metadata(cfg_path, manifests, device)
@@ -698,6 +732,8 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
 
         recorder = StabilityRecorder(model, emit)
     train_start = time.perf_counter()
+    # Keep the original FP32 validation call contract for earlier experiments.
+    validation_options = {"cpu_scores": True} if exp6 else {}
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -760,7 +796,7 @@ def train_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         coverage = require_epoch_coverage(order, train_stems, split="train")
         scheduler.step()
         try:
-            val_metrics = evaluate_epoch(model, val_loader, device, use_amp=False, cpu_scores=exp6)
+            val_metrics = evaluate_epoch(model, val_loader, device, use_amp=False, **validation_options)
         except (FloatingPointError, EvidenceError) as exc:
             if recorder:
                 recorder.fail(f"validation: {exc}")

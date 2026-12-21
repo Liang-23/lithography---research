@@ -184,6 +184,39 @@ class AuditTests(unittest.TestCase):
         self.reject(lambda d, r: r["radial_bins"][-1].update(abs_sum=100))
         self.reject(lambda d, r: r.update(ac_mse_hex=0.0.hex()))
 
+    def test_parseval_and_shuffle_share_spatial_sums(self):
+        rng = torch.Generator().manual_seed(43)
+        pred, target = torch.rand(2, 128, 128, generator=rng)
+        support = torch.ones_like(pred, dtype=torch.bool)
+        residual2 = (pred.double() - target.double()).square()
+        energy = target.double().square()
+        reductions = []
+        real_sum, real_mean = torch.Tensor.sum, torch.Tensor.mean
+
+        def reduce_once(x, *args, **kwargs):
+            if x.numel() == target.numel():
+                if torch.equal(x.reshape_as(energy), energy):
+                    reductions.append("target")
+                if torch.equal(x.reshape_as(residual2), residual2):
+                    reductions.append("residual")
+            return real_sum(x, *args, **kwargs)
+
+        def independent_mean(x, *args, **kwargs):
+            if x.numel() == pred.numel() and torch.equal(x.reshape_as(residual2), residual2):
+                self.fail("Second spatial reduction in Parseval")
+            return real_mean(x, *args, **kwargs)
+
+        with mock.patch.object(torch.Tensor, "sum", reduce_once), mock.patch.object(torch.Tensor, "mean", independent_mean):
+            row = evaluate.build_mask_evidence(pred, target, pred, stem="s", family_id="f",
+                                               split="val", target_channel="litho", support=support)
+            evaluate._shuffle_scores(pred[None], (pred + .01)[None], target[None],
+                                     target_energy_fp64=row["target_energy_fp64"])
+        self.assertCountEqual(reductions, ["target", "residual"])
+        mse = row["squared_error_sum_fp64"] / row["pixel_count"]
+        self.assertEqual(row["parseval_error"], max(abs(row["dc_mse"] + row["ac_mse"] - mse),
+                                                   abs(row["in_band_mse"] + row["out_of_band_mse"] - mse)))
+        self.reject(lambda d, r: r.update(parseval_error=_next(1e-12, math.inf)))
+
     def test_target_energy_and_tensor_binding(self):
         mask, target, _ = self.samples[0]
         def prefix(blob):
@@ -257,6 +290,144 @@ class AuditTests(unittest.TestCase):
         self.assertEqual((observed["negative_pixel_count"], observed["neg_fraction"]), (1, 0.5))
         self.assertEqual(observed["min_intensity"], -1e-100)
 
+    def test_transform_peak_uses_host_ratio_of_recorded_norms(self):
+        # One device division step here would change the strict gate and the worst value.
+        peak = 1e-6
+        num = torch.tensor([peak, peak / 2], dtype=torch.float64)
+        norm = torch.ones_like(num)
+        device_ratio = torch.nextafter(num, torch.zeros_like(num))
+        rows = [{}, {}]
+        with mock.patch.object(metrics, "_relative_l2", return_value=(device_ratio, num, norm)):
+            observed = metrics._observe(rows, "spatial", num, norm, 1e-12, "shift")
+        self.assertEqual(observed, peak)
+        self.assertEqual(observed, max(audit._observation(r, "spatial") for r in rows))
+        self.assertFalse(audit.symmetry_passes(observed, 0.))
+
+    @torch.no_grad()
+    def test_w3_reuses_recipient_modes_and_one_socs_render(self):
+        graph = evaluate.PupilFrequencyGraph(48, 3)
+        mask = self.samples[0][0][None]
+        model = evaluate.build_model("c2_g0", graph, dict(rank=2, d_inv=16, d_eq=4, d_q=4, d_g=8)).eval()
+        _, aux = model(mask, return_aux=True)
+        sparse = evaluate._sparse_renderer(graph, mask.device)
+        with mock.patch.object(model, "predict_modes", side_effect=AssertionError("Duplicate mode prediction")), \
+                mock.patch.object(model.renderer, "forward", wraps=model.renderer.forward) as socs_render, \
+                mock.patch.object(sparse, "forward", wraps=sparse.forward) as sparse_render:
+            socs, w3 = evaluate._socs_diagnostics(model, graph, mask, sparse, aux)
+        for render in (socs_render, sparse_render):
+            render.assert_called_once()
+            self.assertIs(render.call_args.args[0], aux["modes"])
+            self.assertIs(render.call_args.args[1], aux["A_active"])
+        self.assertEqual(w3["socs_min_intensity"], socs["min_intensity"])
+        self.assertEqual(w3["socs_neg_fraction"], socs["neg_fraction"])
+
+    def test_shuffle_scores_replay_at_pilot_resolution(self):
+        generator = torch.Generator().manual_seed(42)
+        pred = torch.rand(4, 128, 128, generator=generator)
+        pred[2].zero_()
+        target = torch.rand(pred.shape, generator=generator)
+        target[2].zero_()
+        shuffled = pred.clone()
+        for i, scale in enumerate((1e-7, .2, 1e-14)):
+            shuffled[i] += scale * torch.randn(128, 128, generator=generator)
+        keys = tuple((str(i), f"family-{i}") for i in range(len(pred)))
+        spec = replace(self.spec, image_shape=(128, 128), keys=keys, frozen_inputs=None)
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            p, q, t = (v.to(device) for v in (pred, shuffled, target))
+            before = metrics.per_mask_error_evidence(p, t)
+            after = metrics.per_mask_error_evidence(q, t)
+            values = evaluate._shuffle_scores(p, q, t)
+            self.assertEqual(values.dtype, torch.float64)
+            delta_sums = (q.double() - p.double()).flatten(1).square().sum(1).tolist()
+            pred_sums = p.double().flatten(1).square().sum(1).tolist()
+            rows = []
+            for i, (a, b, rel, mse, nmse, d2, s2, norm) in enumerate(values.tolist()):
+                s, energy = (before[k][i].item() for k in audit.BASE[:2])
+                self.assertEqual(s2, after["squared_error_sum_fp64"][i].item())
+                self.assertEqual(d2, delta_sums[i])
+                for actual, expected in ((norm, math.sqrt(pred_sums[i])), (rel, math.sqrt(d2) / max(norm, 1e-12)),
+                                         (mse, s2 / 16384), (nmse, s2 / (energy + 1e-12))):
+                    self.assertGreaterEqual(actual, _next(_next(expected, 0.), 0.))
+                    self.assertLessEqual(actual, _next(_next(expected, math.inf), math.inf))
+                diff = dict(mean_abs_diff=a, max_abs_diff=b, mean_rel_l2=rel, shuffled_mse=mse,
+                            shuffled_nmse=nmse, delta_squared_sum_fp64=d2,
+                            shuffled_squared_error_sum_fp64=s2, prediction_norm_fp64=norm)
+                row = dict(stem=keys[i][0], family_id=keys[i][1], donor_stem=keys[(i+1) % len(keys)][0],
+                           gm_descriptor_fp64=[float(i)], shuffle=diff, squared_error_sum_fp64=s,
+                           target_energy_fp64=energy, mse=before["mse"][i].item(), nmse=before["nmse"][i].item())
+                audit.add_hex(diff, audit.SHUFFLE_BASE)
+                audit.add_hex(row, audit.BASE[:2])
+                rows.append(row)
+            summary, gm = audit.shuffle_summary(rows, spec)
+            self.assertEqual(summary["mean_rel_l2"], math.fsum(values[:, 2].tolist()) / len(rows))
+            self.assertEqual(summary["shuffled_mse"], math.fsum(values[:, 6].tolist()) / (16384 * len(rows)))
+            expected_nmse = sum(Fraction(r["shuffle"]["shuffled_squared_error_sum_fp64"]) /
+                                (Fraction(r["target_energy_fp64"]) + audit.EPS) for r in rows) / len(rows)
+            self.assertEqual(summary["shuffled_nmse"], float(expected_nmse))
+            audit.validate_shuffle(dict(per_mask_metrics=rows, cross_mask_gm_shuffle_diag=summary,
+                                        gm_collapse_diag=gm), spec)
+
+    def _repeated_intervention(self, pred, changed):
+        model = SimpleNamespace(render_with_shuffled_context=lambda aux, donor: changed)
+        bank = {s: torch.tensor([[float(i)]]) for i, (s, _) in enumerate(self.spec.keys)}
+        donors = self.constant["cross_mask_gm_shuffle_diag"]["donor_by_stem"]
+        rows = []
+        for stem, family in self.spec.keys:
+            row = dict(stem=stem, family_id=family, squared_error_sum_fp64=0.,
+                       target_energy_fp64=pred.square().sum().item(), mse=0., nmse=0.)
+            audit.add_hex(row, audit.BASE[:2])
+            evaluate._record_shuffle(model, row, pred, pred, dict(g_m=bank[stem]), bank, donors)
+            rows.append(row)
+        return rows, replace(self.spec, image_shape=(128, 128), frozen_inputs=None)
+
+    def test_shuffle_44_ulp_regression_and_tampering(self):
+        # Test the reported pair (~44 relative epsilons) and exactly 44 adjacent FP64 steps.
+        reported, reference = 0.00012657702211709324, 0.00012657702211709448
+        steps = reference
+        for _ in range(44):
+            steps = _next(steps, 0.)
+        pred = torch.zeros(1, 128, 128, dtype=torch.float64)
+        pred[0, 0, 0] = 1.
+        shuffled = pred.clone()
+        shuffled[0, 0, 1] = reference
+        delta = (shuffled - pred).flatten(1)
+        real_norm = torch.Tensor.norm
+
+        def biased_norm(x, *args, **kwargs):
+            if torch.equal(x, delta):
+                return x.new_tensor([biased])
+            return real_norm(x, *args, **kwargs)
+
+        for biased in (reported, steps):
+            with mock.patch.object(torch.Tensor, "norm", biased_norm):
+                self.assertEqual(delta.norm(dim=1).item(), biased)
+                rows, spec = self._repeated_intervention(pred, shuffled)
+            diff = rows[0]["shuffle"]
+            self.assertEqual(diff["prediction_norm_fp64"], 1.)
+            self.assertEqual(math.sqrt(diff["delta_squared_sum_fp64"]), reference)
+            self.assertEqual(diff["mean_rel_l2"], reference)
+            audit.shuffle_summary(rows, spec)
+            bad = deepcopy(rows)
+            bad[0]["shuffle"]["mean_rel_l2"] = biased
+            with self.assertRaisesRegex(audit.EvidenceError, "relative shuffle error"):
+                audit.shuffle_summary(bad, spec)
+        for key in ("mean_rel_l2", "shuffled_mse", "shuffled_nmse"):
+            bad = deepcopy(rows)
+            bad[0]["shuffle"][key] += 1e-9
+            with self.subTest(key=key), self.assertRaises(audit.EvidenceError):
+                audit.shuffle_summary(bad, spec)
+
+    def test_uniform_shuffle_preserves_strict_moment_bounds(self):
+        # Both a pixel mean and fsum([.1] * 3) / 3 can round above the true maximum.
+        pred = torch.zeros(1, 128, 128, dtype=torch.float64)
+        rows, spec = self._repeated_intervention(pred, torch.full_like(pred, .1))
+        self.assertEqual(rows[0]["shuffle"]["mean_abs_diff"], .1)
+        summary, _ = audit.shuffle_summary(rows, spec)
+        self.assertEqual(summary["mean_abs_diff"], summary["max_abs_diff"])
+        rows[0]["shuffle"]["mean_abs_diff"] = _next(.1, math.inf)
+        with self.assertRaisesRegex(audit.EvidenceError, "Impossible shuffle moments"):
+            audit.shuffle_summary(rows, spec)
+
     def test_shuffle_zero_and_reverse_triangle(self):
         def impossible(d, r):
             sh = r["shuffle"]
@@ -268,11 +439,25 @@ class AuditTests(unittest.TestCase):
         self.reject(lambda d, r: r["shuffle"].update(mean_abs_diff=2.))
         self.reject(lambda d, r: r.update(donor_stem=r["stem"]))
         self.reject(lambda d, r: d["cross_mask_gm_shuffle_diag"]["donor_by_stem"].pop(r["stem"]))
-        self.reject(lambda d, r: d["cross_mask_gm_shuffle_diag"].update(delta_nmse_on_shuffle=1e-320),
-                    constant=True)
+        for key in ("mean_abs_diff", "max_abs_diff", "mean_rel_l2", "delta_nmse_on_shuffle", "rel_nmse_degradation"):
+            self.reject(lambda d, r: d["cross_mask_gm_shuffle_diag"].update({key: 1e-320}), constant=True)
         self.reject(lambda d, r: d["per_mask_metrics"].pop())
         self.reject(lambda d, r: d["per_mask_metrics"].__setitem__(1, r))
         self.assertEqual(self.constant["cross_mask_gm_shuffle_diag"]["rel_nmse_degradation"], 0)
+
+    def test_constant_replays_each_donor_and_rejects_one_step_drift(self):
+        calls = []
+        render = evaluate.FDGNNModel.render_with_shuffled_context
+
+        def altered(model, aux, donor):
+            calls.append((len(aux["A_full"]), len(donor)))
+            out = render(model, aux, donor)
+            return torch.nextafter(out, torch.full_like(out, math.inf))
+
+        with mock.patch.object(evaluate.FDGNNModel, "render_with_shuffled_context", altered), \
+                self.assertRaisesRegex(audit.EvidenceError, "Constant intervention changed output"):
+            _fixture(self.samples, "c2_g0", 2)
+        self.assertEqual(calls, [(1, 1)] * len(self.samples))
 
     def test_descriptor_population_bound(self):
         self.assertEqual(audit.descriptor_statistics([[3., 4.]])["gm_inter_mask_std_l2"], 0)

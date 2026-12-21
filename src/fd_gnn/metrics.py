@@ -60,15 +60,26 @@ def per_mask_error_evidence(
     pred: torch.Tensor, target: torch.Tensor, *, eps: float = 1e-12,
 ) -> dict[str, torch.Tensor]:
     """FP64 evaluation path. Range checks belong to the decoded-data boundary."""
+    return _error_evidence(pred, target, eps=eps)[1]
+
+
+def _error_evidence(pred, target, *, eps=1e-12, target_energy_fp64=None):
+    """Return the FP64 residual and scores, optionally reusing one decoded image's energy."""
     _check_eps(eps)
     p, t = (x.double() for x in _image_pair(pred, target))
-    squared = (p - t).square().sum((-2, -1))
-    energy = t.square().sum((-2, -1))
+    residual = p - t
+    squared = residual.square().sum((-2, -1))
+    if target_energy_fp64 is None:
+        energy = t.square().sum((-2, -1))
+    else:
+        if len(t) != 1 or target_energy_fp64 < 0:
+            raise ValueError("Expected one nonnegative target energy")
+        energy = squared.new_tensor([target_energy_fp64])
     den = energy + eps
     ratio = squared / den
     _require_finite(torch.stack((squared, energy, den, ratio)), "per-mask error")
-    return dict(squared_error_sum_fp64=squared, target_energy_fp64=energy,
-                mse=squared / (p.size(-2) * p.size(-1)), nmse=ratio)
+    return residual, dict(squared_error_sum_fp64=squared, target_energy_fp64=energy,
+                          mse=squared / (p.size(-2) * p.size(-1)), nmse=ratio)
 
 
 def mse(pred: torch.Tensor, target: torch.Tensor, *, per_sample: bool = False) -> torch.Tensor:
@@ -335,11 +346,17 @@ def spectral_mse_decomposition(
 ) -> Dict[str, Any]:
     """Two independent partitions of spatial MSE. The exact in-band set includes DC."""
     p, t = _image_pair(pred, target)
-    if support.shape != p.shape[-2:] or support.dtype != torch.bool:
+    residual = p.double() - t.double()
+    spatial = residual.square().sum((-2, -1)) / (p.size(-2) * p.size(-1))
+    return _spectral_mse_parts(residual, support, spatial, per_sample=per_sample)
+
+
+def _spectral_mse_parts(residual, support, spatial, *, per_sample):
+    """Compare the independent FFT partitions with the recorded spatial S / pixels."""
+    if support.shape != residual.shape[-2:] or support.dtype != torch.bool:
         raise ValueError("K-K support must be an H by W boolean mask")
     if not support[support.size(0) // 2, support.size(1) // 2]:
         raise ValueError("K-K support must include DC")
-    residual = p.double() - t.double()
     energy = spectrum_from_intensity(residual).abs().square()
     h, w = support.shape
     dc = energy[:, h // 2, w // 2]
@@ -347,7 +364,6 @@ def spectral_mse_decomposition(
     center = (h // 2) * w + w // 2
     # Sum the AC coefficients directly so a large DC term cannot erase a small AC residual.
     ac = flat[:, :center].sum(1) + flat[:, center + 1:].sum(1)
-    spatial = residual.square().mean((-2, -1))
     inside = energy.masked_fill(~support, 0).sum((-2, -1))
     outside = energy.masked_fill(support, 0).sum((-2, -1))
     error = torch.maximum((dc + ac - spatial).abs(), (inside + outside - spatial).abs())
@@ -434,10 +450,14 @@ def _max_relative_l2(actual: torch.Tensor, expected: torch.Tensor, eps: float, l
 
 def _observe(rows, key, actual, expected, eps, label):
     ratio, num, norm = _relative_l2(actual, expected, eps, label)
-    if rows:
-        for row, values in zip(rows, torch.stack((ratio, num, norm), 1).tolist()):
-            row[key + "_rel_l2"], row[key + "_error_norm"], row[key + "_reference_norm"] = values
-    return ratio.max().item()
+    if not rows:
+        return ratio.max().item()
+    # Strict peaks are replayed with Python division from the recorded norms.
+    # Use that quotient for both the observation and the extremum.
+    for row, (err, ref) in zip(rows, torch.stack((num, norm), 1).tolist()):
+        row[key + "_error_norm"], row[key + "_reference_norm"] = err, ref
+        row[key + "_rel_l2"] = err / max(ref, eps)
+    return max(row[key + "_rel_l2"] for row in rows)
 
 
 def _finite_max(values: torch.Tensor | Sequence[float], label: str) -> float:
