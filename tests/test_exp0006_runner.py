@@ -3,6 +3,8 @@ import copy
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -392,6 +394,23 @@ class RunnerTests(unittest.TestCase):
         b[-1]["excluded"] = ["symmetry"]
         self.assertIsNone(e._paired(a, b, True)["gain"])
 
+    def test_gate0_resists_site_packages_tests_shadowing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "shadow"
+            package = shadow / "tests"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("print('loaded shadow/tests')\n", encoding="utf-8")
+            # An unrelated cwd keeps the checkout off sys.path until Gate 0 adds it.
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(e.ROOT / "src"), str(shadow))),
+                       PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+            result = subprocess.run([sys.executable, "-B", "-m", "fd_gnn.exp0006", "gate0"],
+                                    cwd=tmp, env=env, capture_output=True, encoding="utf-8", timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("loaded shadow/tests", result.stdout)
+        self.assertIn(f"Gate 0 tests {e.ROOT / 'tests/test_exp0006_models.py'}", result.stdout.splitlines())
+        self.assertRegex(result.stderr, r"(?m)^Ran 36 tests in ")
+        self.assertIn("OK", result.stderr.splitlines())
+
     def test_notebook_cells(self):
         nb = e._read(e.ROOT / "notebooks/exp0006_colab_runner.ipynb")
         self.assertEqual((nb["nbformat"], nb["nbformat_minor"]), (4, 5))
@@ -406,6 +425,7 @@ class RunnerTests(unittest.TestCase):
             code = compile(source, cell["id"], "exec")
             if cell["id"] == "exp0006-settings":
                 exec(code, scope)
+        self.assertEqual((scope["COMMIT"], scope["AUTH_SHA256"]), ("", ""))
         for key in ("RUN_STAGE1", "RUN_STAGE2", "RUN_SMOKE"):
             self.assertIs(scope[key], False)
 

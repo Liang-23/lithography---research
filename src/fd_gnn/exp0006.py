@@ -946,10 +946,28 @@ def _dark_gradients():
     return stats
 
 
+def _model_tests():
+    """Load the checkout's Gate 0 module even when invoked outside the repository."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        # A cached package can take precedence even over the first sys.path entry.
+        import tests
+        _require(Path(tests.__file__ or "").resolve() == ROOT / "tests/__init__.py",
+                 f"Unexpected tests package: {tests.__file__}")
+        from tests import test_exp0006_models
+        _require(Path(test_exp0006_models.__file__).resolve() == ROOT / "tests/test_exp0006_models.py",
+                 f"Unexpected Gate 0 module: {test_exp0006_models.__file__}")
+        return test_exp0006_models
+    finally:
+        sys.path.pop(0)
+
+
 @torch.no_grad()
-def _closure_probes():
+def _closure_probes(model_tests=None):
     """Reuse the model gates' analytic spectra. Quantization is a separate observation."""
-    from tests.test_exp0006_models import harmonic, sparse_pair
+    if model_tests is None:
+        model_tests = _model_tests()
+    harmonic, sparse_pair = model_tests.harmonic, model_tests.sparse_pair
 
     spectra = {"C35": harmonic(4), "C55": sparse_pair([(0, 1), (1, -2), (1, 1)], (1, -2)),
                "negative": harmonic(8)}
@@ -1005,8 +1023,10 @@ def matrix():
 
 def gate0():
     matrix()
-    print("synthetic closure", json.dumps(_closure_probes()))
-    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_exp0006_models.py")
+    model_tests = _model_tests()
+    print("Gate 0 tests", Path(model_tests.__file__).resolve())
+    print("synthetic closure", json.dumps(_closure_probes(model_tests)))
+    suite = unittest.defaultTestLoader.loadTestsFromModule(model_tests)
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     _require(result.testsRun and result.wasSuccessful() and not result.skipped, "Synthetic Gate 0 failed")
 
