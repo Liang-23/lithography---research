@@ -36,6 +36,9 @@ PLAN = ROOT / "06_Experiments/EXP-0006/Plan.md"
 ID = "EXP-0006"
 R, L = "track1_resist", "track2_litho"
 SEEDS = (42, 123, 456)
+DEFAULT_BUDGETS = {"stage1": 9000, "stage2": 18000}
+ENV_FILE = "colab_env_meta.json"
+AMENDMENT_FILE = "colab_env_meta_amendment.json"
 YAML_SHA256 = {
     R: "d5e2ee882193242cb6826c40352f6f19969aef22e7eed9d6192160c481068986",
     L: "0d5f7dd058e850c5d366b828238af82a0eb833958946b9c87734f663c25d5726",
@@ -83,6 +86,8 @@ class Case:
     data_root: Path | None = None
     environment_sha256: str | None = None
     retry_of: str | None = None
+    # Only amended cases use the second record. Keep the original case document unchanged.
+    prior_env_sha256: str | None = None
 
     @property
     def model(self):
@@ -308,8 +313,8 @@ def stage2_specs(selection: dict) -> tuple[Spec, ...]:
     return specs
 
 
-def _read(path):
-    return meta.strict_json(meta.artifact_bytes(path))
+def _read(path, expected=None):
+    return meta.strict_json(meta.artifact_bytes(path, expected))
 
 
 def _lines(path):
@@ -367,8 +372,14 @@ def _events(folder, case):
     states = [e["state"] for e in events]
     _require(states in (["running"], ["running", "trained"], ["running", "trained", "completed"],
                         ["running", "diagnostic_failure"]), "Incomplete, failed or reordered run")
-    if case.environment_sha256:
-        meta.artifact_bytes(folder.parent / "colab_env_meta.json", case.environment_sha256)
+    if case.prior_env_sha256 is not None:
+        meta.artifact_bytes(folder.parent / ENV_FILE, case.prior_env_sha256)
+        _require(case.environment_sha256, "Missing amendment identity")
+        amendment = _read(folder.parent / AMENDMENT_FILE, case.environment_sha256)
+        _check_fields(amendment, dict(git_sha=case.provenance["git_sha"], prior_env_sha256=case.prior_env_sha256),
+                      "budget amendment")
+    elif case.environment_sha256:
+        meta.artifact_bytes(folder.parent / ENV_FILE, case.environment_sha256)
     return events
 
 
@@ -508,9 +519,19 @@ def _failure_files(folder, case):
     return meta.file_hashes(paths)
 
 
-def verify_completed(folder: Path, case: Case) -> dict:
+def verify_completed(folder: Path, case: Case, *, prior_budget=None) -> dict:
+    prior = prior_budget is not None and case.run_id in prior_budget["runs"]
+    if prior:
+        _require(folder.is_dir() and case.stage == 1 and case.retry_of is None and
+                 case.provenance.get("git_sha") == prior_budget["git_sha"] and
+                 case.environment_sha256 == prior_budget["colab_env_meta_sha256"] and
+                 case.prior_env_sha256 is None, "Missing or mismatched prior budget run")
     events = _events(folder, case)
     last = events[-1]
+    if prior:
+        _require(last["state"] == "completed" and
+                 last.get("artifact_sha256") == prior_budget["runs"][case.run_id],
+                 "Prior budget run incomplete or artifact pin changed")
     if last["state"] == "diagnostic_failure":
         hashes = _failure_files(folder, case)
         _require(last["sha256"] == hashes, "Diagnostic evidence changed")
@@ -520,15 +541,30 @@ def verify_completed(folder: Path, case: Case) -> dict:
     hashes = record["hashes"]
     path = folder / "artifact_manifest.json"
     _inventory(folder, [*hashes, path.name, "events.jsonl"])
-    _require(hashes == _read(path) and meta.sha256_file(path) == last["artifact_sha256"] and
+    _require(last.get("artifact_sha256") and hashes == _read(path, last["artifact_sha256"]) and
              hashes["training_manifest.json"] == events[1]["training_sha256"], "Damaged completion record")
     return record
 
 
-def _replay(records, specs, stage, selection=None):
+def _replaced_priors(records, prior_budget):
+    """A separately authorized retry replaces a result, never the obligation to audit the signed original."""
+    for ref in records:
+        case = ref["case"]
+        if case.retry_of is None:
+            continue
+        run = _run_id(_number(case.spec, case.stage, case.seed))
+        if run in prior_budget["runs"]:
+            original = replace(case, run_id=run, retry_of=None, context=dict(case.context, run_id=run),
+                               provenance=dict(case.provenance, run_id=run, git_sha=prior_budget["git_sha"]),
+                               environment_sha256=prior_budget["colab_env_meta_sha256"], prior_env_sha256=None)
+            yield dict(folder=ref["folder"].parent / run, case=original)
+
+
+def _replay(records, specs, stage, selection=None, *, prior_budget=None):
     seeds = (42,) if stage == 1 else SEEDS
     expected = [(s, k) for s in specs for k in seeds]
     _require(len(records) == len(expected), "Incomplete matrix")
+    prior_runs = prior_budget["runs"] if stage == 1 and prior_budget is not None else {}
     checked = []
     for record, (spec, seed) in zip(records, expected):
         _require(set(record) == {"case", "folder"}, "Only raw run references may enter replay")
@@ -546,11 +582,26 @@ def _replay(records, specs, stage, selection=None):
                       variant=spec.variant, run_id=case.run_id, eval_split=case.eval_split,
                       effective_config_sha256=digest(case.effective_config)), "run")
         _check_fields(case.provenance, case.context, "context")
-        checked.append(verify_completed(record["folder"], case))
-    _require(len({r["case"].run_id for r in checked}) == len(expected), "Duplicate run")
-    for key in ("git_sha", "plan_sha256", "payload_sha256", "manifest_sha256"):
+        checked.append(verify_completed(record["folder"], case, prior_budget=prior_budget))
+    run_ids = {r["case"].run_id for r in checked}
+    _require(len(run_ids) == len(expected), "Duplicate run")
+    if prior_runs:
+        for ref in _replaced_priors(records, prior_budget):
+            verify_completed(**ref, prior_budget=prior_budget)
+            run_ids.add(ref["case"].run_id)
+        _require(prior_runs.keys() <= run_ids, "Missing signed prior budget run")
+    for key in ("plan_sha256", "payload_sha256", "manifest_sha256"):
         _require(len({digest(r["case"].provenance[key]) for r in checked}) == 1, "Mixed run identity")
-    _require(len({r["case"].environment_sha256 for r in checked}) == 1, "Mixed environments")
+    current = [r["case"] for r in checked if r["case"].run_id not in prior_runs]
+    if current:
+        _require(len({c.provenance["git_sha"] for c in current}) == 1, "Mixed run identity")
+        _require(len({c.environment_sha256 for c in current}) == 1, "Mixed environments")
+        if prior_budget is not None:
+            prior_env = prior_budget["colab_env_meta_sha256"]
+            _require(current[0].provenance["git_sha"] != prior_budget["git_sha"] and
+                     current[0].environment_sha256 and current[0].environment_sha256 != prior_env and
+                     all(c.prior_env_sha256 == prior_env for c in current),
+                     "Unauthorized reuse of prior budget identity")
     audit.require_paired_inputs([r["result"] for r in checked if "result" in r])
     return checked
 
@@ -581,8 +632,8 @@ def _stage1_records(records):
     return rows
 
 
-def select_stage1(records: list[dict]) -> dict:
-    return _selection(_stage1_records(_replay(records, MATRIX, 1)))
+def select_stage1(records: list[dict], *, prior_budget=None) -> dict:
+    return _selection(_stage1_records(_replay(records, MATRIX, 1, prior_budget=prior_budget)))
 
 
 def _mean(values):
@@ -619,9 +670,9 @@ def _paired(a, b, resist):
                 paired_ci95=np.quantile(draws, [.025, .975], **method).tolist())
 
 
-def compare_stage2(records: list[dict], selection: dict) -> dict:
+def compare_stage2(records: list[dict], selection: dict, *, prior_budget=None) -> dict:
     specs = stage2_specs(selection)
-    runs = _replay(records, specs, 2, selection)
+    runs = _replay(records, specs, 2, selection, prior_budget=prior_budget)
     groups = {s.variant: runs[3*i:3*i+3] for i, s in enumerate(specs)}
     summary, comparisons = {}, {}
     for name, group in groups.items():
@@ -652,6 +703,25 @@ def check_authorization(authorization, scope, plan_hash, approval_ref, frozen, g
                   manifest_sha256=MANIFEST_SHA256), "execution authorization")
     _require(isinstance(auth["run_scopes"], list) and scope in auth["run_scopes"] and
              set(auth["run_scopes"]) <= {"stage1", "stage2"}, "Unauthorized phase")
+    if "stage_budget_sec" in auth:
+        budgets = auth["stage_budget_sec"]
+        _require(isinstance(budgets, dict) and budgets.keys() == DEFAULT_BUDGETS.keys() and
+                 all(type(budgets[k]) is int and minimum <= budgets[k] <= 86400
+                     for k, minimum in DEFAULT_BUDGETS.items()), "Invalid stage_budget_sec")
+    if "prior_budget_runs" in auth:
+        prior = auth["prior_budget_runs"]
+        _require(isinstance(prior, dict) and set(prior) == {"git_sha", "colab_env_meta_sha256", "runs"},
+                 "Invalid prior_budget_runs")
+        _require(isinstance(prior["git_sha"], str) and prior["git_sha"] != git_sha and
+                 re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", prior["git_sha"]),
+                 "Invalid prior budget git_sha")
+        runs = prior["runs"]
+        _require(isinstance(runs, dict) and runs and
+                 runs.keys() <= {_run_id(i) for i in range(1, len(MATRIX) + 1)},
+                 "Expected canonical Stage 1 prior budget runs")
+        _require(all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha)
+                     for sha in (prior["colab_env_meta_sha256"], *runs.values())),
+                 "Invalid prior budget SHA-256")
     for track, sha in YAML_SHA256.items():
         meta.frozen_text_hashes(_path(ROOT, track).read_bytes(), sha)
 
@@ -717,12 +787,22 @@ def _environment(git, plan):
                 producer="EXP-0004", consumer=ID)
 
 
+def _check_environment(path, expected, sha256):
+    saved = _read(path, sha256)
+    _require(isinstance(saved, dict) and "utc" in saved, f"Invalid {path.name}")
+    saved.pop("utc")
+    _require(digest(saved) == digest(expected), f"Execution environment changed: {path.name}")
+
+
 class Runner:
     def __init__(self, args):
         self.authorization = (args.authorization, args.authorization_sha256)
         scope = "stage1" if args.command in ("stage1", "select") else "stage2"
         self.git, self.plan = approval(scope, self.authorization)
         self.auth = meta.strict_json(meta.artifact_bytes(args.authorization, args.authorization_sha256))
+        self.budgets = self.auth.get("stage_budget_sec", DEFAULT_BUDGETS).copy()
+        self.prior_budget = self.auth.get("prior_budget_runs")
+        self.prior_env_hash = None
         _require(not meta.colab_context(), "Nested experiment contexts")
         self.manifest_dir, self.data_root, self.output = (getattr(args, k).resolve() for k in
                                                          ("manifest_dir", "data_root", "output_dir"))
@@ -730,16 +810,26 @@ class Runner:
                      for p in (ROOT, self.data_root, self.manifest_dir)), "Separate outputs from checkout and data")
         self.environment = _environment(self.git, self.plan)
         self.verify_pilot()
-        self.output.mkdir(parents=True, exist_ok=True)
-        path = self.output / "colab_env_meta.json"
-        if path.exists():
+        path = self.output / ENV_FILE
+        if self.prior_budget is not None:
+            prior_git = self.prior_budget["git_sha"]
+            self.prior_env_hash = self.prior_budget["colab_env_meta_sha256"]
+            _check_environment(path, dict(self.environment, git_sha=prior_git), self.prior_env_hash)
+            path = self.output / AMENDMENT_FILE
+            amendment = dict(self.environment, prior_env_sha256=self.prior_env_hash, prior_git_sha=prior_git)
+            if not path.exists():
+                _publish(path, dict(utc=_utc(), **amendment))
+            self.env_hash = meta.sha256_file(path)
+            _check_environment(path, amendment, self.env_hash)
+        elif path.exists():
             saved = _read(path)
             saved.pop("utc")
             _require(saved == self.environment, "Execution environment changed")
+            self.env_hash = meta.sha256_file(path)
         else:
+            self.output.mkdir(parents=True, exist_ok=True)
             _require(not any(self.output.iterdir()), "Missing environment evidence")
-            _publish(path, dict(utc=_utc(), **self.environment))
-        self.env_hash = meta.sha256_file(path)
+            self.env_hash = _publish(path, dict(utc=_utc(), **self.environment))
         self.selection_path = self.output / "stage1_selection.json"
         self.freeze_path = self.output / "stage2_training_freeze.json"
         self.selection = None
@@ -759,7 +849,11 @@ class Runner:
         _pilot(self.pilot)
 
     def make_case(self, spec, stage, seed):
-        case = case_identity(ROOT, spec, stage=stage, seed=seed, git_sha=self.git, plan_sha256=self.plan,
+        canonical = _run_id(_number(spec, stage, seed))
+        prior = (stage == 1 and self.prior_budget is not None and canonical in self.prior_budget["runs"]
+                 and canonical not in self.retries)
+        git = self.prior_budget["git_sha"] if prior else self.git
+        case = case_identity(ROOT, spec, stage=stage, seed=seed, git_sha=git, plan_sha256=self.plan,
                              pilot=self.pilot, manifest_dir=self.manifest_dir,
                              selection=self.selection if stage == 2 else None)
         while case.run_id in self.retries:
@@ -767,7 +861,8 @@ class Runner:
             case = replace(case, run_id=run, retry_of=case.run_id, context=dict(case.context, run_id=run),
                            provenance=dict(case.provenance, run_id=run))
         identity = {k: self.environment[k] for k in meta.ENVIRONMENT}
-        return replace(case, data_root=self.data_root, environment_sha256=self.env_hash,
+        return replace(case, data_root=self.data_root, environment_sha256=self.prior_env_hash if prior else self.env_hash,
+                       prior_env_sha256=None if prior else self.prior_env_hash,
                        provenance=dict(case.provenance, **identity))
 
     def refs(self, stage):
@@ -776,7 +871,7 @@ class Runner:
         return [dict(case=c, folder=self.output / c.run_id) for c in cases]
 
     def select(self, publish=False):
-        self.selection = select_stage1(self.refs(1))
+        self.selection = select_stage1(self.refs(1), prior_budget=self.prior_budget)
         if publish:
             sha = _publish(self.selection_path, self.selection)
             _publish(self.selection_path.with_suffix(".sha256"), sha)
@@ -788,7 +883,10 @@ class Runner:
         _require(self.selection and digest(meta.strict_json(raw)) == digest(self.selection), "Stage 1 selection changed")
 
     def freeze(self, publish=False):
-        self.check_selection()
+        if self.selection is None or self.prior_budget is not None:
+            self.select()
+        else:
+            self.check_selection()
         refs = self.refs(2)
         frozen = {c["case"].run_id: _training(**c) for c in refs}
         self.frozen = dict(selection_sha256=digest(self.selection), protocol=STATS, training=frozen)
@@ -827,6 +925,9 @@ class Runner:
             CONTEXT.reset(token)
 
     def run_case(self, folder, case, operation):
+        if self.prior_budget is not None and case.run_id in self.prior_budget["runs"]:
+            verify_completed(folder, case, prior_budget=self.prior_budget)
+            return 0.
         if folder.exists():
             events = _events(folder, case)
             state = events[-1]["state"]
@@ -875,12 +976,24 @@ class Runner:
             raise
 
     def run(self, stage, phase="train"):
-        if stage == 2 and phase == "train" and self.freeze_path.exists():
-            self.freeze()
-            return
+        if stage == 2 and phase == "train":
+            if self.freeze_path.exists():
+                self.freeze()
+                return
+            if self.selection is None:
+                self.select()
         refs = self.refs(stage)
-        limit = 9000 if stage == 1 else 18000
-        used = sum(sum(e["seconds"] for e in _events(r["folder"], r["case"])) for r in refs if r["folder"].exists())
+        limit = self.budgets[f"stage{stage}"]
+        pinned = []
+        if stage == 1 and self.prior_budget is not None:
+            # Audit every pinned run before dispatching any new case, even for a non-prefix subset.
+            prior_runs = self.prior_budget["runs"]
+            pinned = [r for r in refs if r["case"].run_id in prior_runs]
+            pinned.extend(_replaced_priors(refs, self.prior_budget))
+            for ref in pinned:
+                self.run_case(**ref, operation="evaluate")
+            refs = [r for r in refs if r["case"].run_id not in prior_runs]
+        used = sum(sum(e["seconds"] for e in _events(**r)) for r in pinned + refs if r["folder"].exists())
         completed = []
         for ref in refs:
             folder, case = ref["folder"], ref["case"]
@@ -903,7 +1016,7 @@ class Runner:
 
     def summarize(self):
         self.freeze()
-        summary = compare_stage2(self.refs(2), self.selection)
+        summary = compare_stage2(self.refs(2), self.selection, prior_budget=self.prior_budget)
         rows = self.selection["records"]
         r2 = rows[1]
         anchor = {}
@@ -911,9 +1024,9 @@ class Runner:
             row = rows[j]
             anchor[row["variant"]] = {k: row[k] - r2[k] for k in ("val_nmse", "val_iou")}
         probes = {}
+        refs = self.refs(1)
         for j in (1, 8, 9):
-            ref = self.refs(1)[j]
-            report = verify_completed(**ref)["result"]
+            report = verify_completed(**refs[j], prior_budget=self.prior_budget)["result"]
             if j == 8:
                 probes["closure_coverage"] = statistics.mean(x["coverage"] for x in
                                                               report["hex_closure_diagnostics"].values())
@@ -1098,8 +1211,8 @@ def main():
     if args.command == "stage1":
         runner.run(1)
         return
-    runner.select(publish=args.command == "select")
     if args.command == "select":
+        runner.select(publish=True)
         print("promoted", runner.selection["promoted"])
     elif args.command == "summarize":
         runner.summarize()

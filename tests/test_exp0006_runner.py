@@ -24,18 +24,33 @@ APPROVAL_REF = ("Project lead explicit chat approval on 2026-12-21 authorizing E
                 "(stage1 + stage2), DATA-0001 pilot reuse, and Colab L4 execution")
 
 
+def synthetic_authorization(git_sha, **extra):
+    return dict(experiment_id="EXP-0006", approved_by="project-lead", approval_ref=APPROVAL_REF,
+                plan_frozen_at="2026-12-21", plan_sha256=meta.frozen_text_hashes(e.PLAN.read_bytes())[1],
+                git_sha=git_sha, yaml_sha256=e.YAML_SHA256, matrix_sha256=e.MATRIX_SHA256,
+                payload_sha256=e.PAYLOAD_SHA256, manifest_sha256=e.MANIFEST_SHA256,
+                run_scopes=["stage1", "stage2"], **extra)
+
+
+def synthetic_pilot():
+    return dict(experiment_id="EXP-0004", data_id="DATA-0001", payload_sha256=e.PAYLOAD_SHA256,
+                manifest_sha256={f"pilot_{k}.csv": v for k, v in e.MANIFEST_SHA256.items()},
+                split_counts=dict(train=1000, val=200, test=200), unique_families=1400, total_png_files=5600,
+                cross_split_family_overlap=0, cross_split_stem_overlap=0)
+
+
+def synthetic_manifest(path):
+    split = path.stem.split("_")[1]
+    count = synthetic_pilot()["split_counts"][split]
+    rows = [dict(stem=f"{split}{i}", family_id=f"{split}f{i}") for i in range(count)]
+    return rows, "a"*64, e.MANIFEST_SHA256[split]
+
+
 def synthetic_case(spec, seed=42, selection=None):
-    pilot = dict(experiment_id="EXP-0004", data_id="DATA-0001", payload_sha256=e.PAYLOAD_SHA256,
-                 manifest_sha256={f"pilot_{k}.csv": v for k, v in e.MANIFEST_SHA256.items()},
-                 split_counts=dict(train=1000, val=200, test=200), unique_families=1400, total_png_files=5600,
-                 cross_split_family_overlap=0, cross_split_stem_overlap=0)
-    def manifest(path):
-        split = path.stem.split("_")[1]
-        rows = [dict(stem=f"{split}{i}", family_id=f"{split}f{i}") for i in range(pilot["split_counts"][split])]
-        return rows, "a"*64, e.MANIFEST_SHA256[split]
-    with mock.patch.object(meta, "read_manifest", side_effect=manifest):
+    with mock.patch.object(meta, "read_manifest", new=synthetic_manifest):
         return e.case_identity(e.ROOT, spec, stage=2 if selection else 1, seed=seed, git_sha="a"*40,
-                               plan_sha256="b"*64, pilot=pilot, manifest_dir=Path("synthetic"), selection=selection)
+                               plan_sha256="b"*64, pilot=synthetic_pilot(), manifest_dir=Path("synthetic"),
+                               selection=selection)
 
 
 class RunnerTests(unittest.TestCase):
@@ -259,7 +274,8 @@ class RunnerTests(unittest.TestCase):
                 (folder / "events.jsonl").write_bytes(b"synthetic")
                 refs.append(dict(case=case, folder=folder))
 
-            def evidence(folder, case):
+            def evidence(folder, case, *, prior_budget=None):
+                self.assertIsNone(prior_budget)
                 row = rows[e.MATRIX.index(case.spec)]
                 exact = dict(nmse=row["nmse"], contour_iou=row["iou"])
                 scores = dict(exact=exact, metrics={k: float(audit.exact_value(v)) for k, v in exact.items()})
@@ -274,6 +290,7 @@ class RunnerTests(unittest.TestCase):
                             shared_init=None, stability=None, training={})
 
             runner = object.__new__(e.Runner)
+            runner.prior_budget = None
             runner.selection_path = Path(tmp) / "stage1_selection.json"
             runner.refs = lambda stage: refs
             with mock.patch.object(e, "verify_completed", side_effect=evidence) as verify:
@@ -362,11 +379,8 @@ class RunnerTests(unittest.TestCase):
             yaml = SimpleNamespace(safe_load=train._fallback_yaml_load)
 
         git_sha = "a" * 40
-        plan_sha = meta.frozen_text_hashes(e.PLAN.read_bytes())[1]
-        auth = dict(experiment_id="EXP-0006", approved_by="project-lead", approval_ref=APPROVAL_REF,
-                    plan_frozen_at="2026-12-21", plan_sha256=plan_sha, git_sha=git_sha,
-                    yaml_sha256=e.YAML_SHA256, matrix_sha256=e.MATRIX_SHA256, payload_sha256=e.PAYLOAD_SHA256,
-                    manifest_sha256=e.MANIFEST_SHA256, run_scopes=["stage1", "stage2"])
+        auth = synthetic_authorization(git_sha)
+        plan_sha = auth["plan_sha256"]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("sys.modules", yaml=yaml), \
                 mock.patch.object(meta, "_git", return_value=git_sha), \
                 mock.patch.object(meta, "colab_git_dirty", return_value=False) as dirty:
@@ -403,6 +417,46 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(audit.EvidenceError, "Unauthorized phase"):
                 verify("stage2", stage1_sha)
 
+    def test_budget_authorization_schema_and_byte_pin(self):
+        git = "a" * 40
+        auth = synthetic_authorization(git)
+        limits = dict(stage1=18000, stage2=36000)
+        pins = {e._run_id(i): "b" * 64 for i in (1, 10)}
+        prior = dict(git_sha="c" * 40, colab_env_meta_sha256="d" * 64, runs=pins)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "authorization.json"
+
+            def check(**fields):
+                pin = meta.write_artifact(path, dict(auth, **fields))
+                e.check_authorization((path, pin), "stage1", auth["plan_sha256"], APPROVAL_REF,
+                                      auth["plan_frozen_at"], git)
+                return pin
+
+            check(stage_budget_sec=dict(stage1=9000, stage2=18000))
+            check(stage_budget_sec=dict(stage1=86400, stage2=86400))
+            check(prior_budget_runs=dict(prior, git_sha="f" * 64))
+            pin = check(stage_budget_sec=limits, prior_budget_runs=prior)
+            path.write_bytes(path.read_bytes() + b" ")
+            with self.assertRaisesRegex(ValueError, "Artifact changed"):
+                e.check_authorization((path, pin), "stage2", auth["plan_sha256"], APPROVAL_REF,
+                                      auth["plan_frozen_at"], git)
+            for bad in (None, [], {}, {"stage1": 18000}, dict(limits, other=1),
+                        dict(limits, stage1=True), dict(limits, stage2=False),
+                        dict(limits, stage1=18000.), dict(limits, stage2="36000"),
+                        dict(limits, stage1=8999), dict(limits, stage2=17999),
+                        dict(limits, stage1=86401), dict(limits, stage2=86401)):
+                with self.subTest(stage_budget_sec=bad), self.assertRaisesRegex(ValueError, "stage_budget_sec"):
+                    check(stage_budget_sec=bad)
+            for bad in (None, [], {}, {"runs": pins}, dict(prior, extra=1), dict(prior, git_sha=git),
+                        dict(prior, git_sha=None), dict(prior, git_sha="A"*40), dict(prior, git_sha="c"*41),
+                        dict(prior, colab_env_meta_sha256="d"*63), dict(prior, colab_env_meta_sha256="E"*64),
+                        dict(prior, runs=[]), dict(prior, runs={}),
+                        *(dict(prior, runs={key: "e"*64}) for key in
+                          (e._run_id(0), e._run_id(11), e._run_id(32), "RUN-EXP-0006-01", "RUN-EXP-0005-001")),
+                        *(dict(prior, runs={e._run_id(1): value}) for value in (None, True, "0"*63, "F"*64, "g"*64))):
+                with self.subTest(prior_budget_runs=bad), self.assertRaises(ValueError):
+                    check(prior_budget_runs=bad)
+
     def test_conflicting_context_and_fake_dispatch(self):
         case = synthetic_case(e.MATRIX[0])
         with mock.patch.dict(os.environ, {meta.EXP0006_COLAB_CONTEXT: json.dumps(case.context)}, clear=True):
@@ -434,6 +488,7 @@ class RunnerTests(unittest.TestCase):
             sha = e._training(folder, case, publish=True)
             e._event(folder, case, "trained", training_sha256=sha)
             runner = object.__new__(e.Runner)
+            runner.prior_budget = None
             self.assertEqual(runner.run_case(folder, case, "train"), 0)
             with self.assertRaises(ValueError):
                 e._training(folder, replace(case, provenance=dict(case.provenance, seed=42)))
@@ -559,6 +614,358 @@ class RunnerTests(unittest.TestCase):
                     self.assertNotIn("$", code)
             for link in re.findall(r"\]\(([^)]+)\)", doc):
                 self.assertTrue((path.parent / link).exists(), link)
+
+
+class BudgetAmendmentTests(unittest.TestCase):
+    """Real authorization, dispatch gates, files, event chains, freeze and replay with synthetic jobs."""
+
+    old_git, new_git = "a" * 40, "b" * 40
+    limits = {"stage1": 18000, "stage2": 36000}
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.output = self.root / "outputs"
+        self.original = self.output / "colab_env_meta.json"
+        self.amendment = self.output / "colab_env_meta_amendment.json"
+        self.environment = dict(python_version="3.11", torch_version="2.5", cuda_version="12",
+                                gpu_name="NVIDIA L4", tf32=False, dependencies_sha256="f"*64,
+                                yaml_sha256=e.YAML_SHA256, manifest_sha256=e.MANIFEST_SHA256,
+                                payload_sha256=e.PAYLOAD_SHA256, matrix_sha256=e.MATRIX_SHA256)
+        self.calls = []
+        self.seconds = 0
+        self.third = 101
+        stack.enter_context(mock.patch.dict("sys.modules", yaml=SimpleNamespace(safe_load=train._fallback_yaml_load)))
+        self.git = stack.enter_context(mock.patch.object(meta, "_git"))
+        stack.enter_context(mock.patch.object(meta, "colab_git_dirty", return_value=False))
+        stack.enter_context(mock.patch.object(e, "_environment",
+                            new=lambda git, plan: dict(self.environment, git_sha=git, plan_sha256=plan)))
+        stack.enter_context(mock.patch.object(e.Runner, "verify_pilot",
+                            new=lambda runner: setattr(runner, "pilot", synthetic_pilot())))
+        stack.enter_context(mock.patch.object(meta, "read_manifest", new=synthetic_manifest))
+        stack.enter_context(mock.patch.object(e, "time", SimpleNamespace(monotonic=lambda: self.seconds)))
+        stack.enter_context(mock.patch.object(train, "train_from_args", new=self.dispatch))
+        stack.enter_context(mock.patch.object(evaluate, "evaluate_from_args", new=self.dispatch))
+        stack.enter_context(mock.patch.object(meta, "audit_training", new=lambda folder, model, *args:
+                            ({}, {}, meta.file_hashes([folder / (model + "_best.pt")]))))
+        stack.enter_context(mock.patch.object(e, "_model_audit"))
+        stack.enter_context(mock.patch.object(e, "_extra_training",
+                            new=lambda folder, case, log: meta.file_hashes([folder / "case.json"])))
+        stack.enter_context(mock.patch.object(e, "validate_report", new=self.report))
+        stack.enter_context(mock.patch.object(e, "print", create=True))
+
+    def runner(self, git, command="stage1", **fields):
+        self.git.return_value = git
+        path = self.root / "authorization.json"
+        pin = meta.write_artifact(path, synthetic_authorization(git, **fields))
+        return e.Runner(SimpleNamespace(authorization=path, authorization_sha256=pin, command=command,
+                                        manifest_dir=self.root / "manifests", data_root=self.root / "data",
+                                        output_dir=self.output))
+
+    def dispatch(self, args):
+        runner, case, operation = e.CONTEXT.get()
+        self.assertEqual(e.dispatch_args(Path(args.config), meta.colab_context(), args, operation), case)
+        self.calls.append((case.run_id, operation))
+        folder = runner.output / case.run_id
+        if operation == "train":
+            self.seconds += 1200
+            e._publish(folder / (case.model + "_best.pt"), {"synthetic": case.run_id})
+        else:
+            self.seconds += 36
+            value = {5: self.third, 9: 50, 10: 100}.get(int(case.run_id[-3:]), 200)
+            e._publish(e._report(folder, case), {"sse": value})
+
+    @staticmethod
+    def report(path, case):
+        folder = path.parent
+        hashes = meta.file_hashes([folder / "case.json", folder / (case.model + "_best.pt"),
+                                   folder / "training_manifest.json", path])
+        value = e._read(path)["sse"]
+        exact = dict(nmse=audit._fraction(Fraction(value) / (1 + audit.EPS)),
+                     contour_iou=audit._fraction(Fraction(1, 2)))
+        scores = dict(exact=exact, metrics={k: float(audit.exact_value(v)) for k, v in exact.items()})
+        channel = case.config["data"]["target_channel"]
+        masks = [dict(stem=s, family_id=f, mask_sha256="1"*64, target_sha256="2"*64, target_energy_fp64=1.,
+                      squared_error_sum_fp64=float(value), split=case.eval_split, target_channel=channel)
+                 for s, f in case.split_keys]
+        result = dict(per_mask_metrics=masks, split=case.eval_split, target_channel=channel,
+                      metrics=scores["metrics"], shifted_metrics={}, total_wall_sec=1., g5_probe_sec=0.,
+                      evaluation_images_per_sec=200., sample_set_sha256="3"*64,
+                      hex_closure_diagnostics={"sample": {"coverage": 1.}},
+                      transport_diagnostics={"sample": {k: {"contraction_relative": 0.}
+                                             for k in ("zero", "tiny", "weak", "ordinary")}})
+        return dict(case=case, folder=folder, state="completed", excluded=[], scores=scores, hashes=hashes,
+                    result=result, shared_init=None, stability=None, training={})
+
+    def interrupted(self):
+        initial = self.runner(self.old_git)
+        self.assertEqual(initial.budgets, {"stage1": 9000, "stage2": 18000})
+        with self.assertRaisesRegex(RuntimeError, "GPU budget exhausted"):
+            initial.run(1)
+        self.assertEqual(self.seconds, 8652)
+        self.assertEqual(self.calls, [(e._run_id(i), op) for i in range(1, 8) for op in ("train", "evaluate")])
+        self.calls.clear()
+        self.assertFalse((self.output / e._run_id(8)).exists())
+        self.assertFalse(self.amendment.exists())
+        pins = {e._run_id(i): meta.sha256_file(self.output / e._run_id(i) / "artifact_manifest.json")
+                for i in range(1, 8)}
+        return dict(git_sha=self.old_git, colab_env_meta_sha256=meta.sha256_file(self.original), runs=pins)
+
+    def snapshot(self, prior):
+        return {p.relative_to(self.output): p.read_bytes() for p in self.output.rglob("*") if p.is_file()
+                and (p == self.original or p.relative_to(self.output).parts[0] in prior["runs"])}
+
+    def test_budget_only_keeps_single_revision_and_counts_history(self):
+        prior = self.interrupted()
+        before = self.snapshot(prior)
+        with self.assertRaisesRegex(ValueError, "environment changed"):
+            self.runner(self.new_git, stage_budget_sec=self.limits)
+        with self.assertRaisesRegex(RuntimeError, "GPU budget exhausted"):
+            self.runner(self.old_git, stage_budget_sec=dict(self.limits, stage1=9491)).run(1)
+        self.assertEqual(self.calls, [])
+        resumed = self.runner(self.old_git, stage_budget_sec=self.limits)
+        resumed.run(1)
+        self.assertEqual(self.calls, [(e._run_id(i), op) for i in (8, 9, 10) for op in ("train", "evaluate")])
+        self.assertEqual(self.snapshot(prior), before)
+        self.assertFalse(self.amendment.exists())
+
+    def test_amendment_through_18_stage2_runs(self):
+        self.third = 102
+        self.complete_amendment(18)
+
+    def test_amendment_through_21_stage2_runs(self):
+        self.complete_amendment(21)
+
+    def complete_amendment(self, count):
+        prior = self.interrupted()
+        before = self.snapshot(prior)
+        options = dict(stage_budget_sec=self.limits, prior_budget_runs=prior)
+        with self.assertRaisesRegex(RuntimeError, "GPU budget exhausted"):
+            self.runner(self.new_git, prior_budget_runs=prior).run(1)
+        self.assertEqual(self.calls, [])
+        amendment_bytes = self.amendment.read_bytes()
+        resumed = self.runner(self.new_git, **options)
+        self.assertEqual(resumed.budgets, self.limits)
+        self.assertEqual(resumed.prior_env_hash, prior["colab_env_meta_sha256"])
+        self.assertEqual(resumed.env_hash, meta.sha256_file(self.amendment))
+        amendment = e._read(self.amendment)
+        self.assertTrue(amendment.pop("utc"))
+        self.assertEqual(amendment, dict(resumed.environment, prior_env_sha256=resumed.prior_env_hash,
+                                         prior_git_sha=self.old_git))
+        resumed.run(1)
+        self.assertEqual(self.calls, [(e._run_id(i), op) for i in (8, 9, 10) for op in ("train", "evaluate")])
+        self.assertEqual(self.snapshot(prior), before)
+        refs = resumed.refs(1)
+        with self.assertRaisesRegex(ValueError, "Mixed run identity"):
+            e.select_stage1(refs)
+        selected = self.runner(self.new_git, "select", **options)
+        selected.select(publish=True)
+        rows = e._read(selected.selection_path)["records"]
+        self.assertEqual([r["git_sha"] for r in rows], [self.old_git]*7 + [self.new_git]*3)
+        self.assertEqual([r["environment_sha256"] for r in rows],
+                         [resumed.prior_env_hash]*7 + [resumed.env_hash]*3)
+        self.assertEqual(self.amendment.read_bytes(), amendment_bytes)
+
+        self.calls.clear()
+        if count == 18:
+            default = self.runner(self.new_git, "stage2", prior_budget_runs=prior)
+            default.select()
+            with self.assertRaisesRegex(RuntimeError, "GPU budget exhausted"):
+                default.run(2)
+            self.assertEqual(len(self.calls), 15)  # 15 synthetic jobs at 1200 seconds each.
+        stage2 = self.runner(self.new_git, "stage2", **options)
+        stage2.select()
+        self.assertEqual(stage2.selection, selected.selection)
+        refs = stage2.refs(2)
+        ids = [r["case"].run_id for r in refs]
+        self.assertEqual(len(ids), count)
+        self.assertTrue(all(r["case"].provenance["git_sha"] == self.new_git and
+                            r["case"].environment_sha256 == resumed.env_hash for r in refs))
+        stage2.run(2)
+        self.assertEqual(self.calls, [(run, "train") for run in ids])
+        self.runner(self.new_git, "stage2", **options).freeze(publish=True)
+        test = self.runner(self.new_git, "stage2", **options)
+        test.freeze()
+        test.run(2, "test")
+        self.assertEqual(self.calls[count:], [(run, "evaluate") for run in ids])
+        with mock.patch.object(e, "_dark_gradients", return_value=[]), \
+                mock.patch.object(e, "_closure_probes", return_value=[]):
+            self.runner(self.new_git, "summarize", **options).summarize()
+        summary = e._read(self.output / "exp0006_summary.json")
+        self.assertEqual(summary["stage1"], rows)
+        self.assertEqual(summary["selection_sha256"], e.digest(selected.selection))
+        self.assertEqual(sum(len(group["runs"]) for group in summary["groups"].values()), count)
+        self.assertEqual(self.snapshot(prior), before)
+        self.assertEqual(self.amendment.read_bytes(), amendment_bytes)
+
+        # Even individually valid reports cannot authorize a mixed Stage 2 matrix.
+        case = refs[-1]["case"]
+        with mock.patch.object(e, "verify_completed", new=self.individual_report):
+            refs[-1]["case"] = replace(case, provenance=dict(case.provenance, git_sha=self.old_git))
+            with self.assertRaisesRegex(ValueError, "Mixed run identity"):
+                e.compare_stage2(refs, stage2.selection, prior_budget=prior)
+            refs[-1]["case"] = replace(case, environment_sha256=stage2.prior_env_hash)
+            with self.assertRaisesRegex(ValueError, "Mixed environments"):
+                e.compare_stage2(refs, stage2.selection, prior_budget=prior)
+
+    def individual_report(self, folder, case, *, prior_budget=None):
+        return self.report(e._report(folder, case), case)
+
+    def test_original_and_amendment_must_match_the_complete_environment(self):
+        prior = dict(git_sha=self.old_git, colab_env_meta_sha256="0"*64, runs={e._run_id(1): "1"*64})
+        with self.assertRaises(ValueError):
+            self.runner(self.new_git, prior_budget_runs=prior)
+        self.assertFalse(self.original.exists())
+        initial = self.runner(self.old_git)
+        original = self.original.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Artifact changed"):
+            self.runner(self.new_git, prior_budget_runs=prior)
+        prior["colab_env_meta_sha256"] = initial.env_hash
+        self.original.write_bytes(original + b" ")
+        with self.assertRaisesRegex(ValueError, "Artifact changed"):
+            self.runner(self.new_git, prior_budget_runs=prior)
+        self.original.write_bytes(original)
+        for change in (dict(plan_sha256="1"*64), dict(git_sha=self.new_git), dict(gpu_name="NVIDIA T4"),
+                       dict(torch_version="2.6"), dict(tf32=0), dict(dependencies_sha256="2"*64),
+                       dict(extra="unapproved")):
+            raw = dict(meta.strict_json(original), **change)
+            sha = meta.write_artifact(self.original, raw)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "environment changed"):
+                self.runner(self.new_git, prior_budget_runs=dict(prior, colab_env_meta_sha256=sha))
+            self.assertEqual(meta.sha256_file(self.original), sha)
+            self.assertFalse(self.amendment.exists())
+        self.original.write_bytes(original)
+        self.runner(self.new_git, prior_budget_runs=prior)
+        amendment = e._read(self.amendment)
+        for change in (dict(prior_git_sha="f"*40), dict(prior_env_sha256="4"*64),
+                       dict(git_sha=self.old_git), dict(torch_version="2.6"), dict(extra=1)):
+            sha = meta.write_artifact(self.amendment, dict(amendment, **change))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "environment changed"):
+                self.runner(self.new_git, prior_budget_runs=prior)
+            self.assertEqual(meta.sha256_file(self.amendment), sha)
+        self.assertEqual(self.original.read_bytes(), original)
+
+    def test_pinned_runs_are_read_only_and_must_be_completed(self):
+        prior = self.interrupted()
+        before = self.snapshot(prior)
+        pins = prior["runs"].copy()
+        pins[e._run_id(10)] = "1"*64
+        missing = self.runner(self.new_git, stage_budget_sec=self.limits, prior_budget_runs=dict(prior, runs=pins))
+        with self.assertRaisesRegex(ValueError, "Missing or mismatched"):
+            missing.run(1)
+        self.assertFalse((self.output / e._run_id(10)).exists())
+        runner = self.runner(self.new_git, stage_budget_sec=self.limits, prior_budget_runs=prior)
+        refs = runner.refs(1)
+        ref = refs[0]
+        self.assertEqual(runner.run_case(**ref, operation="train"), 0.)
+        self.assertEqual(self.snapshot(prior), before)
+        diagnostic = refs[6]
+        events = diagnostic["folder"] / "events.jsonl"
+        original = events.read_bytes()
+        events.write_bytes(original.splitlines(keepends=True)[0])
+        e._event(diagnostic["folder"], diagnostic["case"], "diagnostic_failure",
+                 artifact_sha256=prior["runs"][e._run_id(7)])
+        with self.assertRaisesRegex(ValueError, "Prior budget run"):
+            runner.run_case(**diagnostic, operation="train")
+        events.write_bytes(original)
+        ledger = ref["folder"] / "events.jsonl"
+        lines = ledger.read_bytes().splitlines(keepends=True)
+        last = meta.strict_json(lines[-1])
+        del last["artifact_sha256"]
+        for modified in (lines[:1], lines[:2], lines[:2] + [json.dumps(last).encode() + b"\n"],
+                         lines[:2] + [json.dumps(dict(last, artifact_sha256="0"*64)).encode() + b"\n"]):
+            raw = b"".join(modified)
+            ledger.write_bytes(raw)
+            with self.subTest(lines=len(modified)), self.assertRaisesRegex(ValueError, "Prior budget run"):
+                runner.run_case(**ref, operation="evaluate")
+            self.assertEqual(ledger.read_bytes(), raw)
+        ledger.write_bytes(b"".join(lines))
+        # The terminal pin alone is insufficient if any byte in the manifest changed.
+        manifest = ref["folder"] / "artifact_manifest.json"
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "Artifact changed: artifact_manifest.json"):
+            runner.run(1)
+        self.assertEqual(self.calls, [])
+
+    def test_replay_checks_every_pin_and_the_entire_protocol(self):
+        prior = self.interrupted()
+        runner = self.runner(self.new_git, stage_budget_sec=self.limits, prior_budget_runs=prior)
+        runner.run(1)
+        runner.select(publish=True)
+        refs = runner.refs(1)
+        for path in (self.original, self.amendment):
+            raw = path.read_bytes()
+            path.write_bytes(raw + b" ")
+            with self.subTest(path=path.name), self.assertRaisesRegex(ValueError, "Artifact changed"):
+                e.verify_completed(**refs[-1])
+            path.write_bytes(raw)
+        pins = prior["runs"].copy()
+        pins[e._run_id(7)] = "0"*64
+        with self.assertRaisesRegex(ValueError, "artifact pin changed"):
+            e.select_stage1(refs, prior_budget=dict(prior, runs=pins))
+        del pins[e._run_id(7)]
+        with self.assertRaisesRegex(ValueError, "Mixed run identity"):
+            e.select_stage1(refs, prior_budget=dict(prior, runs=pins))
+        for change in (dict(git_sha="f"*40), dict(colab_env_meta_sha256="e"*64)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "mismatched prior"):
+                e.select_stage1(refs, prior_budget=dict(prior, **change))
+
+        # Isolate the matrix checks from per-case validation, including internally consistent context edits.
+        case = refs[-1]["case"]
+        with mock.patch.object(e, "verify_completed", new=self.individual_report):
+            for key, value in (("git_sha", "d"*40), ("plan_sha256", "1"*64), ("payload_sha256", "2"*64),
+                               ("manifest_sha256", dict(e.MANIFEST_SHA256, val="3"*64))):
+                edit = {key: value}
+                context = dict(case.context, **edit) if key in case.context else case.context
+                refs[-1]["case"] = replace(case, context=context, provenance=dict(case.provenance, **edit))
+                with self.subTest(field=key), self.assertRaisesRegex(ValueError, "Mixed run identity"):
+                    e.select_stage1(refs, prior_budget=prior)
+            refs[-1]["case"] = replace(case, environment_sha256="4"*64)
+            with self.assertRaisesRegex(ValueError, "Mixed environments"):
+                e.select_stage1(refs, prior_budget=prior)
+            refs[-1]["case"] = replace(case, prior_env_sha256="5"*64)
+            with self.assertRaisesRegex(ValueError, "Unauthorized reuse"):
+                e.select_stage1(refs, prior_budget=prior)
+            refs[-1]["case"] = case
+            for ref in refs[7:]:
+                c = ref["case"]
+                ref["case"] = replace(c, provenance=dict(c.provenance, git_sha=self.old_git),
+                                      environment_sha256=runner.env_hash)
+            with self.assertRaisesRegex(ValueError, "Unauthorized reuse"):
+                e.select_stage1(refs, prior_budget=prior)
+
+        # A cached selection cannot be used to freeze or summarize after changing a signed event.
+        events = refs[0]["folder"] / "events.jsonl"
+        events.write_bytes(events.read_bytes().replace(prior["runs"][e._run_id(1)].encode(), b"0"*64))
+        for action in (runner.freeze, runner.summarize):
+            with self.subTest(action=action.__name__), self.assertRaisesRegex(ValueError, "artifact pin changed"):
+                action()
+        self.assertFalse(runner.freeze_path.exists())
+
+    def test_retry_uses_amendment_identity(self):
+        prior = self.interrupted()
+        before = self.snapshot(prior)
+        old = e._run_id(1)
+        retry = dict(run_id=e._run_id(32), retry_of=old,
+                     incident_sha256=e.digest(meta.file_hashes((self.output / old).iterdir())))
+        bad = dict(prior, runs={**prior["runs"], old: "0"*64})
+        with self.assertRaisesRegex(ValueError, "artifact pin changed"):
+            self.runner(self.new_git, prior_budget_runs=bad, retries=[retry], stage_budget_sec=self.limits).run(1)
+        with self.assertRaisesRegex(RuntimeError, "GPU budget exhausted"):
+            self.runner(self.new_git, prior_budget_runs=prior, retries=[retry]).run(1)
+        self.assertEqual(self.calls, [])
+        runner = self.runner(self.new_git, prior_budget_runs=prior, retries=[retry], stage_budget_sec=self.limits)
+        case = runner.make_case(e.MATRIX[0], 1, 42)
+        self.assertEqual((case.run_id, case.retry_of), (e._run_id(32), old))
+        self.assertEqual((case.provenance["git_sha"], case.environment_sha256), (self.new_git, runner.env_hash))
+        runner.run(1)
+        runner.select(publish=True)
+        rows = runner.selection["records"]
+        self.assertEqual([row["run_id"] for row in rows], [e._run_id(i) for i in (32, *range(2, 11))])
+        self.assertEqual(self.snapshot(prior), before)
+        with self.assertRaisesRegex(ValueError, "artifact pin changed"):
+            e.select_stage1(runner.refs(1), prior_budget=bad)
 
 
 if __name__ == "__main__":
