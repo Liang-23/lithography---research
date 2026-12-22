@@ -578,6 +578,9 @@ class RunnerTests(unittest.TestCase):
         log_path = e.PLAN.with_name("Run_Log.md")
         self.assertTrue(log_path.is_file())
         run_log = log_path.read_text(encoding="utf-8")
+        result_path = e.PLAN.with_name("Result.md")
+        self.assertTrue(result_path.is_file())
+        result = result_path.read_text(encoding="utf-8")
         register_path = e.PLAN.parent.parent / "Experiment_Register.md"
         register = register_path.read_text(encoding="utf-8")
         plan_header = plan.split("\n---\n", 1)[0].splitlines()
@@ -587,10 +590,18 @@ class RunnerTests(unittest.TestCase):
                      "approval_status: approved", "approved_by: project-lead", f'approval_ref: "{APPROVAL_REF}"',
                      "plan_frozen_at: 2026-12-21", "run_scopes: [stage1, stage2]", "core_alignment: pass"):
             self.assertIn(line, plan_header)
-        for line in ("id: EXP-0006-RUN-LOG", "experiment_state: preregistered", "run_ids: []",
-                     f'approval_ref: "{APPROVAL_REF}"'):
-            self.assertIn(line, log_header)
-        self.assertIn(meta.frozen_text_hashes(e.PLAN.read_bytes())[1], run_log)
+        result_header = result.split("\n---\n", 1)[0].splitlines()
+        run_ids = ", ".join(f"RUN-EXP-0006-{n:03d}" for n in (*range(1, 17), *range(20, 32)))
+        for header, suffix in ((log_header, "RUN-LOG"), (result_header, "RESULT")):
+            for line in (f"id: EXP-0006-{suffix}", "experiment_id: EXP-0006", "experiment_state: completed",
+                         "review_status: unreviewed", "updated_at: 2026-12-22", f"run_ids: [{run_ids}]"):
+                self.assertIn(line, header)
+        self.assertIn(f'approval_ref: "{APPROVAL_REF}"', log_header)
+        self.assertIn("type: experiment-result", result_header)
+        self.assertIn("authority_scope: EXP-0006-only", result_header)
+        plan_sha = "66bae09fec69da334e3b807d04bfd63ebbfabf4a10fe30dfe6cc3995702871dd"
+        self.assertEqual(meta.frozen_text_hashes(e.PLAN.read_bytes())[1], plan_sha)
+        self.assertIn(plan_sha, run_log)
         for name in [s.variant for s in e.MATRIX] + list(e.SLOTS):
             self.assertIn(name, plan)
         for sha in (*e.YAML_SHA256.values(), *e.MANIFEST_SHA256.values(), e.MATRIX_SHA256, e.PAYLOAD_SHA256):
@@ -598,11 +609,12 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(sha, run_log)
         entries = [r for r in register.splitlines() if r.startswith("| EXP-0006 |")]
         self.assertEqual(len(entries), 1)
-        for text in ("EXP-0006/Plan.md", "preregistered", "Yes (2026-12-21)", "EXP-0006/Run_Log.md",
-                     "method-local ablation approved 2026-12-21", "Result not created",
-                     "METHOD-0003", "DATA-0001", "2026-12-21"):
+        self.assertIn("updated_at: 2026-12-22", register.split("\n---\n", 1)[0].splitlines())
+        for text in ("EXP-0006/Plan.md", r"completed (Stage 1 + Stage 2 3-seed $128\times128$, not verified)",
+                     "Yes (2026-12-21)", "[Run_Log](EXP-0006/Run_Log.md) and [Result](EXP-0006/Result.md)",
+                     "method-local ablation approved 2026-12-21", "METHOD-0003", "DATA-0001", "2026-12-22"):
             self.assertIn(text, entries[0])
-        for path, doc in ((e.PLAN, plan), (log_path, run_log), (register_path, register)):
+        for path, doc in ((e.PLAN, plan), (log_path, run_log), (result_path, result), (register_path, register)):
             self.assertNotIn("wiki/", doc.lower())
             self.assertNotRegex(doc, r"\\[()\[\]]")
             self.assertEqual(doc.splitlines().count("$$") % 2, 0)
